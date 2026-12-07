@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TraitDecl, TypeExpr, Visibility};
 use crate::error::TranspileError;
+use crate::godot_api::{GodotTypeIndex, parse_indexed_type};
 use crate::parse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +48,41 @@ pub struct SymbolTable {
     pub class_methods: HashMap<(String, String), TypeExpr>,
     pub class_props: HashMap<(String, String), TypeExpr>,
     pub class_members: HashMap<(String, String), MemberAccessInfo>,
+    pub utility_functions: HashMap<String, TypeExpr>,
 }
 
 impl SymbolTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Populate Godot engine classes, inheritance, properties, methods, and utility function
+    /// return types from a `GodotTypeIndex` (generated from `godot --dump-extension-api`).
+    pub fn load_godot_type_index(&mut self, index: &GodotTypeIndex) {
+        for (child, parent) in &index.parents {
+            self.class_parents
+                .entry(child.clone())
+                .or_insert_with(|| parent.clone());
+        }
+        for (name, ty) in &index.utilities {
+            self.utility_functions
+                .entry(name.clone())
+                .or_insert_with(|| parse_indexed_type(ty));
+        }
+        for (cls, pmap) in &index.props {
+            for (pn, pt) in pmap {
+                self.class_props
+                    .entry((cls.clone(), pn.clone()))
+                    .or_insert_with(|| parse_indexed_type(pt));
+            }
+        }
+        for (cls, mmap) in &index.methods {
+            for (mn, mt) in mmap {
+                self.class_methods
+                    .entry((cls.clone(), mn.clone()))
+                    .or_insert_with(|| parse_indexed_type(mt));
+            }
+        }
     }
 
     pub fn register_enum(&mut self, name: impl Into<String>, kind: EnumKind) {

@@ -1,6 +1,8 @@
 pub mod ast;
 pub mod codegen;
 pub mod error;
+pub mod godot_api;
+pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod phpdoc;
@@ -12,6 +14,7 @@ use crate::codegen::Codegen;
 use crate::error::TranspileError;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
+pub use crate::godot_api::{GodotApi, GodotTypeIndex};
 pub use crate::symbols::{EnumKind, SymbolTable};
 
 /// Parse PhunGD (`.phun`) source code into an AST.
@@ -27,7 +30,7 @@ pub fn transpile(source: &str) -> Result<String, TranspileError> {
 }
 
 /// Transpile PhunGD (`.phun`) source code using a project-wide `SymbolTable`
-/// so cross-file references (such as `enum` types) resolve cleanly.
+/// so cross-file references (enums, interfaces, traits, Godot API types) resolve cleanly.
 ///
 /// Designed to be shared seamlessly between `phungd-cli` and a future Godot 4 GDExtension crate.
 pub fn transpile_with_symbols(

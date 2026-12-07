@@ -2096,7 +2096,7 @@ impl Codegen {
                         "collect" => Some(TypeExpr::Named("GDArray".to_string())),
                         "sname" => Some(TypeExpr::Named("StringName".to_string())),
                         "npath" => Some(TypeExpr::Named("NodePath".to_string())),
-                        _ => None,
+                        other => self.symbols.utility_functions.get(other).cloned(),
                     }
                 } else {
                     None

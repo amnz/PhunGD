@@ -1,4 +1,4 @@
-use phungd_core::{SymbolTable, transpile, transpile_with_symbols};
+use phungd_core::{GodotApi, GodotTypeIndex, SymbolTable, transpile, transpile_with_symbols};
 
 #[test]
 fn transpiles_stats_manager_phun() {
@@ -534,6 +534,106 @@ class BadRecord extends RefCounted
     let missing_class = "<?php class X extends RefCounted { use NonExistentTrait; }";
     let err2 = transpile_with_symbols(missing_class, &symbols).unwrap_err();
     assert!(err2.message.contains("NonExistentTrait"));
+}
+
+#[test]
+fn infers_external_godot_api_types_without_var_annotations() {
+    let index_json = r#"{
+        "godot_version": "Godot Engine v4.7.stable",
+        "parents": { "FileAccess": "RefCounted", "Time": "GDObject", "JSON": "Resource" },
+        "utilities": { "lerpf": "float", "typeof": "int" },
+        "props": { "Vector2": { "x": "float", "y": "float" } },
+        "methods": {
+            "FileAccess": { "open": "FileAccess", "get_as_text": "string" },
+            "Time": {
+                "get_date_dict_from_system": "GDDictionary",
+                "get_unix_time_from_datetime_dict": "int"
+            }
+        }
+    }"#;
+    let index = GodotTypeIndex::from_json(index_json).expect("should parse godot_api_types.json");
+
+    let mut symbols = SymbolTable::new();
+    symbols.load_godot_type_index(&index);
+
+    // No @var annotations on any local variable — types come straight from GodotTypeIndex!
+    let src = r#"<?php
+class ApiInferenceDemo extends RefCounted
+{
+    public function demo(Vector2 $pos): void
+    {
+        $file = FileAccess::open('user://save.json', FileAccess::READ);
+        if ($file === null) {
+            return;
+        }
+        $text = $file->get_as_text();
+        $parsed = JSON::parse_string($text);
+        $d = Time::get_date_dict_from_system();
+        $unix = Time::get_unix_time_from_datetime_dict($d);
+        $smooth = lerpf(0.0, 10.0, 0.5);
+        $px = $pos->x;
+    }
+}
+"#;
+    let gd = transpile_with_symbols(src, &symbols).expect("should transpile with GodotTypeIndex");
+    assert!(gd.contains("var file: FileAccess = FileAccess.open(\"user://save.json\", FileAccess.READ)"));
+    assert!(gd.contains("var text: String = file.get_as_text()"));
+    // JSON.parse_string returns Variant -> intentionally untyped!
+    assert!(gd.contains("var parsed = JSON.parse_string(text)"));
+    assert!(gd.contains("var d: Dictionary = Time.get_date_dict_from_system()"));
+    assert!(gd.contains("var unix: int = Time.get_unix_time_from_datetime_dict(d)"));
+    assert!(gd.contains("var smooth: float = lerpf(0.0, 10.0, 0.5)"));
+    assert!(gd.contains("var px: float = pos.x"));
+}
+
+#[test]
+fn parses_mini_extension_api_and_generates_php_stubs() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "global_constants": [ { "name": "MY_CONST", "value": 42 } ],
+        "global_enums": [ { "name": "Error", "values": [ { "name": "OK", "value": 0 } ] } ],
+        "utility_functions": [
+            { "name": "lerpf", "return_type": "float", "is_vararg": false, "arguments": [
+                { "name": "from", "type": "float" },
+                { "name": "to", "type": "float" },
+                { "name": "weight", "type": "float" }
+            ]},
+            { "name": "print", "is_vararg": true, "arguments": [] }
+        ],
+        "builtin_classes": [
+            { "name": "Vector2", "members": [{ "name": "x", "type": "float" }], "methods": [
+                { "name": "length", "return_type": "float", "is_static": false, "is_vararg": false }
+            ]}
+        ],
+        "singletons": [ { "name": "Time", "type": "Time" } ],
+        "classes": [
+            { "name": "Object", "methods": [] },
+            { "name": "Time", "inherits": "Object", "methods": [
+                { "name": "get_ticks_msec", "is_static": false, "is_vararg": false, "return_value": { "type": "int" } }
+            ]}
+        ]
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini extension_api should parse");
+    let stubs = api.generate_php_stubs();
+    assert!(stubs.contains("const MY_CONST = 42;"));
+    assert!(stubs.contains("const OK = 0;"));
+    assert!(stubs.contains("function lerpf(float|int $from, float|int $to, float|int $weight): float {}"));
+    // PHP keyword `print` must be skipped in PHP stubs
+    assert!(!stubs.contains("function print("));
+    // `Object` mapped to `GDObject`, singleton `Time` method becomes `static`
+    assert!(stubs.contains("class GDObject {"));
+    assert!(stubs.contains("class Time extends GDObject {"));
+    assert!(stubs.contains("public static function get_ticks_msec(): int {}"));
+
+    // Round-trip compact type index
+    let idx = api.to_type_index();
+    let roundtrip = GodotTypeIndex::from_json(&idx.to_json()).unwrap();
+    assert_eq!(roundtrip.utilities.get("lerpf").map(String::as_str), Some("float"));
+    assert_eq!(
+        roundtrip.methods.get("Time").and_then(|m| m.get("get_ticks_msec")).map(String::as_str),
+        Some("int")
+    );
 }
 
 #[test]

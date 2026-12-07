@@ -173,18 +173,17 @@ PHP 標準の `array_*` / `str_*` 関数群は廃止し、Godot 標準の `snake
 
 ---
 
-## IDEサポート（スタブファイル構成）
-トランスパイラと併せて、VSCode / PHPStan 用のスタブファイル（`stubs/phungd_stubs.php`）と `.vscode/settings.json` をプロジェクト内に配置する（実行時は読み込まれない）。
-- `GDObject`, `GDArray<T>`, `GDDictionary<K, V>`, `PackedStringArray`, `GDString` のクラス定義
-- `await()`, `node()`, `unique_node()`, `sname()`, `npath()`, `preload()`, `collect()`, `dict()`, `str()` の関数定義
-- `#[Tool]`, `#[Export]`, `#[ExportRange]`, `#[OnReady]`, `#[Signal]`, `#[Preload]` の Attribute クラス定義
-- Godot エンジンAPI（`RefCounted`, `Resource`, `PackedScene`, `Node`, `Label`, `FileAccess`, `JSON`, `Time` 等）および `typeof()` / `TYPE_*` 定数の型スタブ
+## IDEサポート（スタブファイル構成 & 自動生成）
+トランスパイラと併せて、VSCode / PHPStan 用のスタブファイルと `.vscode/settings.json` をプロジェクト内に配置する（実行時は読み込まれない）。
+- `stubs/phungd_stubs.php`: PhunGD 固有のスタブ（`GDArray<T>`, `GDDictionary<K, V>`, `GDString`, `await()`/`node()`/`unique_node()`/`sname()`/`npath()`/`preload()`/`collect()`/`dict()`/`str()`, Godot アトリビュート群）
+- `stubs/godot_stubs.php` & `stubs/godot_api_types.json`: `phungd gen-stubs --from-godot`（内部で `godot --headless --dump-extension-api` を実行）により自動生成される Godot 4 全クラス・全ユーティリティ関数・全グローバル定数の PHP スタブおよび軽量型キャッシュ。
+  - `stubs/godot_api_types.json` が存在する場合、`phungd` は自動で読み込み、外部 Godot API（`FileAccess::open()`, `Time::get_date_dict_from_system()`, `lerpf()`, `Vector2::$x` 等）の戻り値・プロパティ型も `@var` なしで自動推論する。
 
 ---
 
 ## 実装アーキテクチャ（GDExtension 流用前提）
 最終的に Godot 4 の GDExtension（`godot-rust/gdext`）へそのまま組み込めるよう、Rust の Cargo Workspace 構成でトランスパイラ本体を分離する。
 
-- `crates/phungd-core`: 外部依存ゼロの純粋 Rust トランスパイラライブラリ（`parse`, `transpile`, `transpile_with_symbols`, `SymbolTable`）
-- `crates/phungd-cli`: CLI バイナリ（`phungd` — 単一ファイル・ディレクトリ一括変換、クロスファイル Enum 自動解決）
+- `crates/phungd-core`: 外部依存ゼロの純粋 Rust トランスパイラライブラリ（`parse`, `transpile`, `transpile_with_symbols`, `SymbolTable`, `GodotApi`, `GodotTypeIndex`）
+- `crates/phungd-cli`: CLI バイナリ（`phungd` — `build` / `--watch` 監視 / `check` 検証 / `gen-stubs` スタブ自動生成）
 - `crates/phungd-gdext` *(将来)*: `phungd-core` をそのままリンクする Godot 4 GDExtension クレート

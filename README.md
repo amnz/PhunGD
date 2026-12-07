@@ -633,16 +633,32 @@ cargo run -p phungd-cli -- scripts/stats_manager.phun --stdout
 # 単一ファイルを指定パスへ出力
 cargo run -p phungd-cli -- scripts/stats_manager.phun -o target/stats_manager.gd
 
-# ディレクトリ配下の全 .phun を一括トランスパイル（クロスファイル Enum / Interface を自動解決）
+# ディレクトリ配下の全 .phun を一括トランスパイル（クロスファイル Enum / Interface / Trait を自動解決）
 cargo run -p phungd-cli -- scripts -o target/generated
+
+# ファイル変更を監視して自動再トランスパイル（--watch / -w）
+cargo run -p phungd-cli -- scripts -o target/generated --watch
+
+# .gd を出力せずプロジェクト全体の構文・型・Interface・Trait・可視性を一括チェック（CI 向け）
+cargo run -p phungd-cli -- check scripts
+
+# ローカルの Godot 実行ファイルから全クラス PHP スタブ & 型インデックスを自動生成
+cargo run -p phungd-cli -- gen-stubs --from-godot
 
 # テスト実行
 cargo test --workspace
 ```
 
-### VSCode (Intelephense) セットアップ
+### VSCode (Intelephense) セットアップ & Godot 全 API スタブ
 
-リポジトリ同梱の [.vscode/settings.json](.vscode/settings.json) と [stubs/phungd_stubs.php](stubs/phungd_stubs.php) により、VSCode で `.phun` を開くだけで PHP シンタックスハイライト・型チェック・Godot API 補完が有効になります。
+リポジトリ同梱の [.vscode/settings.json](.vscode/settings.json) と [stubs/phungd_stubs.php](stubs/phungd_stubs.php) に加え、初回セットアップ時に以下を 1 回実行すると、手元の Godot バージョンに完全一致した全 API スタブと型キャッシュが生成されます（`.gitignore` 対象）。
+
+```powershell
+cargo run -p phungd-cli -- gen-stubs --from-godot
+```
+
+- `stubs/godot_stubs.php`: Godot 全クラス・全ユーティリティ関数・全グローバル定数の Intelephense / PHPStan 用スタブ
+- `stubs/godot_api_types.json`: `phungd` が自動読み込みする型キャッシュ。存在すると `FileAccess::open()` や `Time::get_date_dict_from_system()` などの外部 Godot API の戻り値も **`@var` なしで自動型推論**されます。
 
 *(補足: パイプ `|>` は PHP 8.5、PFA `?` は PHP 8.6 の最新仕様のため、Intelephense のパーサバージョンによってはこれら 2 構文に警告波線が表示される場合があります。)*
 
@@ -657,15 +673,18 @@ PhunGD/
 ├── .vscode/
 │   └── settings.json                  # *.phun の PHP 関連付け・Intelephense 設定
 ├── stubs/
-│   └── phungd_stubs.php               # Godot 4 API / GDArray / GDDictionary / GDString / Attributes 型スタブ
+│   ├── phungd_stubs.php               # PhunGD 固有のスタブ（GDArray / GDDictionary / GDString / Attributes / ヘルパー）
+│   ├── godot_stubs.php                # Godot 4 全 API の PHP スタブ（`phungd gen-stubs --from-godot` で自動生成）
+│   └── godot_api_types.json           # トランスパイラ用 Godot API 型インデックス（自動生成）
 ├── crates/
 │   ├── phungd-core/                   # トランスパイラ本体（外部依存ゼロ・GDExtension 流用前提）
-│   └── phungd-cli/                    # CLI バイナリ（phungd）
+│   └── phungd-cli/                    # CLI バイナリ（phungd: build / --watch / check / gen-stubs）
 └── scripts/                           # サンプルスクリプト群（.gd リファレンス & .phun 実装）
     ├── stats_manager.phun             # 統計・セーブ管理（Null合体・match・Collection・str() 等）
     ├── damage_element.phun            # Enum 定義サンプル
     ├── damage_calculator.phun         # クロスファイル Enum 参照・match・パイプ・クロージャー PFA
     ├── damageable.phun                # Interface 定義サンプル（型消去）
-    ├── training_dummy.phun            # Interface 実装クラスサンプル
+    ├── has_health.phun                # Trait 定義サンプル（ゼロコスト Mixin 展開）
+    ├── training_dummy.phun            # Trait 合成 + Interface 実装クラスサンプル
     └── combat_resolver.phun           # Interface 型受け取り & instanceof サンプル
 ```
