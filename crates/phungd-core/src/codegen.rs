@@ -1,0 +1,2110 @@
+use std::collections::HashMap;
+
+use crate::ast::*;
+use crate::error::TranspileError;
+use crate::symbols::{EnumKind, SymbolTable};
+
+pub struct Codegen {
+    out: String,
+    indent: usize,
+    symbols: SymbolTable,
+    scopes: Vec<HashMap<String, Option<TypeExpr>>>,
+    const_types: HashMap<String, TypeExpr>,
+    prop_types: HashMap<String, TypeExpr>,
+    method_return_types: HashMap<String, TypeExpr>,
+    current_return_type: Option<TypeExpr>,
+}
+
+impl Codegen {
+    pub fn new() -> Self {
+        Self::with_symbols(&SymbolTable::new())
+    }
+
+    pub fn with_symbols(symbols: &SymbolTable) -> Self {
+        Self {
+            out: String::new(),
+            indent: 0,
+            symbols: symbols.clone(),
+            scopes: Vec::new(),
+            const_types: HashMap::new(),
+            prop_types: HashMap::new(),
+            method_return_types: HashMap::new(),
+            current_return_type: None,
+        }
+    }
+
+    pub fn generate(mut self, file: &File) -> Result<String, TranspileError> {
+        self.symbols.register_file(file);
+        match &file.item {
+            FileItem::Class(class) => {
+                self.collect_class_signatures(class);
+                self.emit_class(class)?;
+            }
+            FileItem::Enum(enum_decl) => {
+                self.emit_enum(enum_decl)?;
+            }
+        }
+        Ok(self.out)
+    }
+
+    fn emit_enum(&mut self, e: &EnumDecl) -> Result<(), TranspileError> {
+        for attr in &e.attributes {
+            if attr.name == "Tool" {
+                self.out.push_str("@tool\n");
+            }
+        }
+        self.out.push_str(&format!("class_name {}\n", e.name));
+        self.out.push_str("extends RefCounted\n");
+
+        match e.backing_type {
+            None | Some(EnumBackingType::Int) => {
+                self.out.push_str("\nenum Type {\n");
+                for case in &e.cases {
+                    if let Some(val) = &case.value {
+                        let rendered = self.render_expr(val, None)?;
+                        self.out.push_str(&format!("\t{} = {rendered},\n", case.name));
+                    } else {
+                        self.out.push_str(&format!("\t{},\n", case.name));
+                    }
+                }
+                self.out.push_str("}\n");
+
+                if !e.cases.is_empty() {
+                    self.out.push('\n');
+                    for case in &e.cases {
+                        self.out
+                            .push_str(&format!("const {} := Type.{}\n", case.name, case.name));
+                    }
+                }
+            }
+            Some(EnumBackingType::String) => {
+                if !e.cases.is_empty() {
+                    self.out.push('\n');
+                    for case in &e.cases {
+                        let Some(val) = &case.value else {
+                            return Err(TranspileError::codegen(
+                                format!(
+                                    "String-backed enum case `{}::{}` must have a value",
+                                    e.name, case.name
+                                ),
+                                Some(case.span),
+                            ));
+                        };
+                        let rendered = self.render_expr(val, None)?;
+                        self.out
+                            .push_str(&format!("const {}: String = {rendered}\n", case.name));
+                    }
+                }
+            }
+        }
+
+        for m in &e.methods {
+            self.out.push_str("\n\n");
+            self.emit_method(m)?;
+        }
+
+        Ok(())
+    }
+
+    fn collect_class_signatures(&mut self, class: &ClassDecl) {
+        for member in &class.members {
+            match member {
+                ClassMember::Const(c) => {
+                    let ty = resolve_member_type(
+                        c.ty.as_ref(),
+                        c.doc.as_ref().and_then(|d| d.find_var(&c.name)),
+                    )
+                    .or_else(|| c.value.as_ref().and_then(|v| self.infer_expr_type(v)));
+                    if let Some(t) = ty {
+                        self.const_types.insert(c.name.clone(), t);
+                    }
+                }
+                ClassMember::Property(p) => {
+                    let ty = resolve_member_type(
+                        p.ty.as_ref(),
+                        p.doc.as_ref().and_then(|d| d.find_var(&p.name)),
+                    );
+                    if let Some(t) = ty {
+                        self.prop_types.insert(p.name.clone(), t);
+                    }
+                }
+                ClassMember::Method(m) => {
+                    if !is_signal_method(m) {
+                        let ret = resolve_member_type(
+                            m.return_type.as_ref(),
+                            m.doc.as_ref().and_then(|d| d.return_type.as_ref()),
+                        );
+                        if let Some(t) = ret {
+                            self.method_return_types.insert(m.name.clone(), t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_class(&mut self, class: &ClassDecl) -> Result<(), TranspileError> {
+        // #[Tool] must appear at the very top in GDScript
+        for attr in &class.attributes {
+            if attr.name == "Tool" {
+                self.out.push_str("@tool\n");
+            }
+        }
+
+        self.out.push_str(&format!("class_name {}\n", class.name));
+        if let Some(parent) = &class.parent {
+            let gd_parent = map_class_name(parent);
+            self.out.push_str(&format!("extends {gd_parent}\n"));
+        }
+
+        let mut prev_was_method = false;
+        let mut prev_was_const = false;
+        let mut prev_was_prop = false;
+
+        for (idx, member) in class.members.iter().enumerate() {
+            match member {
+                ClassMember::Const(c) => {
+                    if idx == 0 {
+                        self.out.push('\n');
+                    } else if !prev_was_const {
+                        self.out.push('\n');
+                    }
+                    self.emit_const(c)?;
+                    prev_was_const = true;
+                    prev_was_prop = false;
+                    prev_was_method = false;
+                }
+                ClassMember::Property(p) => {
+                    if idx == 0 || !prev_was_prop {
+                        self.out.push('\n');
+                    }
+                    self.emit_property(p)?;
+                    prev_was_const = false;
+                    prev_was_prop = true;
+                    prev_was_method = false;
+                }
+                ClassMember::Method(m) => {
+                    if is_signal_method(m) {
+                        if idx == 0 || prev_was_method {
+                            self.out.push('\n');
+                        }
+                        self.emit_signal(m)?;
+                        prev_was_const = false;
+                        prev_was_prop = false;
+                        prev_was_method = false;
+                    } else {
+                        self.out.push_str("\n\n");
+                        self.emit_method(m)?;
+                        prev_was_const = false;
+                        prev_was_prop = false;
+                        prev_was_method = true;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn emit_const(&mut self, c: &ConstDecl) -> Result<(), TranspileError> {
+        let resolved_ty = resolve_member_type(
+            c.ty.as_ref(),
+            c.doc.as_ref().and_then(|d| d.find_var(&c.name)),
+        );
+        let type_ann = resolved_ty
+            .as_ref()
+            .and_then(|t| render_gd_type(t, &self.symbols))
+            .map(|t| format!(": {t}"))
+            .unwrap_or_default();
+
+        // Check for #[Preload('res://...')]
+        if let Some(preload_attr) = c.attributes.iter().find(|a| a.name == "Preload") {
+            let Some(path_expr) = preload_attr.args.first() else {
+                return Err(TranspileError::codegen(
+                    "#[Preload] requires a resource path argument",
+                    Some(preload_attr.span),
+                ));
+            };
+            let path = self.render_expr(path_expr, None)?;
+            self.out
+                .push_str(&format!("const {}{type_ann} = preload({path})\n", c.name));
+            return Ok(());
+        }
+
+        if let Some(val) = &c.value {
+            let rendered = self.render_expr(val, resolved_ty.as_ref())?;
+            self.out
+                .push_str(&format!("const {}{type_ann} = {rendered}\n", c.name));
+        } else {
+            return Err(TranspileError::codegen(
+                format!("Constant `{}` must have a value or #[Preload] attribute", c.name),
+                Some(c.span),
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit_property(&mut self, p: &PropertyDecl) -> Result<(), TranspileError> {
+        let mut onready_expr: Option<String> = None;
+
+        for attr in &p.attributes {
+            match attr.name.as_str() {
+                "Export" => {
+                    self.out.push_str("@export\n");
+                }
+                "ExportRange" => {
+                    let args: Result<Vec<String>, _> = attr
+                        .args
+                        .iter()
+                        .map(|a| self.render_expr(a, None))
+                        .collect();
+                    self.out
+                        .push_str(&format!("@export_range({})\n", args?.join(", ")));
+                }
+                "OnReady" => {
+                    self.out.push_str("@onready ");
+                    if let Some(Expr::Str(path, _)) = attr.args.first() {
+                        if path.starts_with('%') || path.starts_with('$') {
+                            onready_expr = Some(path.clone());
+                        } else if !path.is_empty() {
+                            onready_expr = Some(format!("${path}"));
+                        }
+                    } else if let Some(expr) = attr.args.first() {
+                        onready_expr = Some(self.render_expr(expr, None)?);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let resolved_ty = resolve_member_type(
+            p.ty.as_ref(),
+            p.doc.as_ref().and_then(|d| d.find_var(&p.name)),
+        );
+        let type_ann = resolved_ty
+            .as_ref()
+            .and_then(|t| render_gd_type(t, &self.symbols))
+            .map(|t| format!(": {t}"))
+            .unwrap_or_default();
+
+        let static_kw = if p.is_static { "static " } else { "" };
+        self.out
+            .push_str(&format!("{static_kw}var {}{type_ann}", p.name));
+
+        if let Some(init) = onready_expr {
+            self.out.push_str(&format!(" = {init}"));
+        } else if let Some(default) = &p.default {
+            let rendered = self.render_expr_multiline(default, resolved_ty.as_ref(), 0)?;
+            self.out.push_str(&format!(" = {rendered}"));
+        }
+
+        if p.hooks.is_empty() {
+            self.out.push('\n');
+        } else {
+            self.out.push_str(":\n");
+            self.indent += 1;
+            for hook in &p.hooks {
+                self.emit_property_hook(hook)?;
+            }
+            self.indent -= 1;
+        }
+        Ok(())
+    }
+
+    fn emit_property_hook(&mut self, hook: &PropertyHook) -> Result<(), TranspileError> {
+        self.push_scope();
+        match hook.kind {
+            PropertyHookKind::Get => {
+                self.write_indent();
+                self.out.push_str("get:\n");
+            }
+            PropertyHookKind::Set => {
+                let param_name = hook
+                    .param
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("value");
+                let param_ty = hook.param.as_ref().and_then(|p| p.ty.clone());
+                self.declare_var(param_name, param_ty);
+                self.write_indent();
+                self.out.push_str(&format!("set({param_name}):\n"));
+            }
+        }
+        self.indent += 1;
+        match &hook.body {
+            PropertyHookBody::Expr(expr) => {
+                self.write_indent();
+                let rendered = self.render_expr(expr, None)?;
+                if hook.kind == PropertyHookKind::Get {
+                    self.out.push_str(&format!("return {rendered}\n"));
+                } else {
+                    self.out.push_str(&format!("{rendered}\n"));
+                }
+            }
+            PropertyHookBody::Block(stmts) => {
+                self.emit_stmts(stmts)?;
+            }
+        }
+        self.indent -= 1;
+        self.pop_scope();
+        Ok(())
+    }
+
+    fn emit_signal(&mut self, m: &MethodDecl) -> Result<(), TranspileError> {
+        let mut params = Vec::new();
+        for p in &m.params {
+            let ty = resolve_member_type(
+                p.ty.as_ref(),
+                m.doc.as_ref().and_then(|d| d.find_param(&p.name)),
+            );
+            let ann = ty
+                .as_ref()
+                .and_then(|t| render_gd_type(t, &self.symbols))
+                .map(|t| format!(": {t}"))
+                .unwrap_or_default();
+            params.push(format!("{}{ann}", p.name));
+        }
+        if params.is_empty() {
+            self.out.push_str(&format!("signal {}\n", m.name));
+        } else {
+            self.out
+                .push_str(&format!("signal {}({})\n", m.name, params.join(", ")));
+        }
+        Ok(())
+    }
+
+    fn emit_method(&mut self, m: &MethodDecl) -> Result<(), TranspileError> {
+        let gd_name = if m.name == "__construct" {
+            "_init"
+        } else {
+            m.name.as_str()
+        };
+
+        let mut param_strs = Vec::new();
+        self.push_scope();
+        for p in &m.params {
+            let ty = resolve_member_type(
+                p.ty.as_ref(),
+                m.doc.as_ref().and_then(|d| d.find_param(&p.name)),
+            );
+            self.declare_var(&p.name, ty.clone());
+            let ann = ty
+                .as_ref()
+                .and_then(|t| render_gd_type(t, &self.symbols))
+                .map(|t| format!(": {t}"))
+                .unwrap_or_default();
+            let def = if let Some(d) = &p.default {
+                format!(" = {}", self.render_expr(d, ty.as_ref())?)
+            } else {
+                String::new()
+            };
+            param_strs.push(format!("{}{ann}{def}", p.name));
+        }
+
+        let resolved_ret = resolve_member_type(
+            m.return_type.as_ref(),
+            m.doc.as_ref().and_then(|d| d.return_type.as_ref()),
+        );
+        let ret_ann = resolved_ret
+            .as_ref()
+            .and_then(|t| render_gd_type(t, &self.symbols))
+            .map(|t| format!(" -> {t}"))
+            .unwrap_or_default();
+
+        let static_kw = if m.is_static { "static " } else { "" };
+        self.out.push_str(&format!(
+            "{static_kw}func {gd_name}({}){ret_ann}:\n",
+            param_strs.join(", ")
+        ));
+
+        self.current_return_type = resolved_ret;
+        self.indent += 1;
+        self.emit_stmts(&m.body)?;
+        self.indent -= 1;
+        self.current_return_type = None;
+        self.pop_scope();
+        Ok(())
+    }
+
+    fn emit_stmts(&mut self, stmts: &[Stmt]) -> Result<(), TranspileError> {
+        if stmts.is_empty() {
+            self.write_indent();
+            self.out.push_str("pass\n");
+            return Ok(());
+        }
+        for stmt in stmts {
+            self.emit_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn emit_stmt(&mut self, stmt: &Stmt) -> Result<(), TranspileError> {
+        match stmt {
+            Stmt::Return { value, .. } => {
+                if let Some(Expr::Match { subject, arms, .. }) = value {
+                    self.emit_return_match(subject, arms)?;
+                    return Ok(());
+                }
+                self.write_indent();
+                if let Some(v) = value {
+                    let expected = self.current_return_type.clone();
+                    let rendered = self.render_expr(v, expected.as_ref())?;
+                    self.out.push_str(&format!("return {rendered}\n"));
+                } else {
+                    self.out.push_str("return\n");
+                }
+            }
+            Stmt::Assign {
+                doc,
+                target,
+                op,
+                value,
+                ..
+            } => {
+                self.emit_assign_stmt(doc.as_ref(), target, *op, value)?;
+            }
+            Stmt::Expr(expr, _) => {
+                // Special case: `$arr->each($fn);` as statement -> native `for` loop
+                if let Expr::MethodCall {
+                    target,
+                    method,
+                    args,
+                    ..
+                } = expr
+                {
+                    if method == "each" && args.len() == 1 {
+                        let t = self.render_expr(target, None)?;
+                        let f = self.render_expr(&args[0], None)?;
+                        let f_call = if matches!(args[0], Expr::ArrowFn { .. }) {
+                            format!("({f}).call(__item)")
+                        } else {
+                            format!("{f}.call(__item)")
+                        };
+                        self.write_indent();
+                        self.out.push_str(&format!("for __item in {t}:\n"));
+                        self.indent += 1;
+                        self.write_indent();
+                        self.out.push_str(&format!("{f_call}\n"));
+                        self.indent -= 1;
+                        return Ok(());
+                    }
+                }
+                if let Expr::PostfixInc { target, is_dec, .. } = expr {
+                    let t = self.render_expr(target, None)?;
+                    let op = if *is_dec { "-=" } else { "+=" };
+                    self.write_indent();
+                    self.out.push_str(&format!("{t} {op} 1\n"));
+                    return Ok(());
+                }
+                self.write_indent();
+                let rendered = self.render_expr(expr, None)?;
+                self.out.push_str(&format!("{rendered}\n"));
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                elseifs,
+                else_body,
+                ..
+            } => {
+                self.write_indent();
+                let c = self.render_expr(cond, None)?;
+                self.out.push_str(&format!("if {c}:\n"));
+                self.indent += 1;
+                self.push_scope();
+                self.emit_stmts(then_body)?;
+                self.pop_scope();
+                self.indent -= 1;
+
+                for (ec, eb) in elseifs {
+                    self.write_indent();
+                    let ec_str = self.render_expr(ec, None)?;
+                    self.out.push_str(&format!("elif {ec_str}:\n"));
+                    self.indent += 1;
+                    self.push_scope();
+                    self.emit_stmts(eb)?;
+                    self.pop_scope();
+                    self.indent -= 1;
+                }
+
+                if let Some(eb) = else_body {
+                    self.write_indent();
+                    self.out.push_str("else:\n");
+                    self.indent += 1;
+                    self.push_scope();
+                    self.emit_stmts(eb)?;
+                    self.pop_scope();
+                    self.indent -= 1;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.write_indent();
+                let c = self.render_expr(cond, None)?;
+                self.out.push_str(&format!("while {c}:\n"));
+                self.indent += 1;
+                self.push_scope();
+                self.emit_stmts(body)?;
+                self.pop_scope();
+                self.indent -= 1;
+            }
+            Stmt::For {
+                init,
+                cond,
+                update,
+                body,
+                ..
+            } => {
+                self.emit_for_stmt(init.as_deref(), cond.as_ref(), update.as_ref(), body)?;
+            }
+            Stmt::Foreach {
+                iter,
+                key,
+                value,
+                body,
+                ..
+            } => {
+                let iter_str = self.render_expr(iter, None)?;
+                self.push_scope();
+                if let Some(k) = key {
+                    self.declare_var(k, None);
+                    self.declare_var(value, None);
+                    // Avoid evaluating complex iter expression twice
+                    if is_simple_var_or_prop(iter) {
+                        self.write_indent();
+                        self.out.push_str(&format!("for {k} in {iter_str}:\n"));
+                        self.indent += 1;
+                        self.write_indent();
+                        self.out.push_str(&format!("var {value} = {iter_str}[{k}]\n"));
+                    } else {
+                        self.write_indent();
+                        self.out.push_str(&format!("var __iter = {iter_str}\n"));
+                        self.write_indent();
+                        self.out.push_str(&format!("for {k} in __iter:\n"));
+                        self.indent += 1;
+                        self.write_indent();
+                        self.out.push_str(&format!("var {value} = __iter[{k}]\n"));
+                    }
+                    self.emit_stmts(body)?;
+                    self.indent -= 1;
+                } else {
+                    let elem_ty = self.infer_iterable_element_type(iter);
+                    let elem_ann = elem_ty
+                        .as_ref()
+                        .and_then(|t| render_gd_type(t, &self.symbols))
+                        .map(|t| format!(": {t}"))
+                        .unwrap_or_default();
+                    self.declare_var(value, elem_ty);
+                    self.write_indent();
+                    self.out
+                        .push_str(&format!("for {value}{elem_ann} in {iter_str}:\n"));
+                    self.indent += 1;
+                    self.emit_stmts(body)?;
+                    self.indent -= 1;
+                }
+                self.pop_scope();
+            }
+            Stmt::Break(_) => {
+                self.write_indent();
+                self.out.push_str("break\n");
+            }
+            Stmt::Continue(_) => {
+                self.write_indent();
+                self.out.push_str("continue\n");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_assign_stmt(
+        &mut self,
+        doc: Option<&crate::phpdoc::PhpDoc>,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+    ) -> Result<(), TranspileError> {
+        if op == AssignOp::Assign {
+            if let Expr::Var(var_name, _) = target {
+                if !self.is_var_declared(var_name) {
+                    let doc_ty = doc.and_then(|d| d.find_var(var_name)).cloned();
+                    // Explicit `@var mixed` opts into Variant; otherwise prefer `@var`, falling back to static inference.
+                    let effective_ty = match doc_ty {
+                        Some(TypeExpr::Named(ref n)) if n == "mixed" => None,
+                        Some(ty) => Some(ty),
+                        None => self.infer_expr_type(value),
+                    };
+                    let type_ann = effective_ty
+                        .as_ref()
+                        .and_then(|t| render_local_var_type(t, value, &self.symbols))
+                        .map(|t| format!(": {t}"))
+                        .unwrap_or_default();
+                    let val_str = self.render_expr(value, effective_ty.as_ref())?;
+                    self.declare_var(var_name, effective_ty);
+                    self.write_indent();
+                    self.out
+                        .push_str(&format!("var {var_name}{type_ann} = {val_str}\n"));
+                    return Ok(());
+                }
+            }
+        }
+
+        if op == AssignOp::CoalesceAssign {
+            let t = self.render_expr(target, None)?;
+            let v = self.render_expr(value, None)?;
+            self.write_indent();
+            self.out.push_str(&format!("if {t} == null:\n"));
+            self.indent += 1;
+            self.write_indent();
+            self.out.push_str(&format!("{t} = {v}\n"));
+            self.indent -= 1;
+            return Ok(());
+        }
+
+        let t = self.render_expr(target, None)?;
+        let v = self.render_expr(value, None)?;
+        let op_str = match op {
+            AssignOp::Assign => "=",
+            AssignOp::AddAssign => "+=",
+            AssignOp::SubAssign => "-=",
+            AssignOp::MulAssign => "*=",
+            AssignOp::DivAssign => "/=",
+            AssignOp::ModAssign => "%=",
+            AssignOp::ConcatAssign => "+=",
+            AssignOp::CoalesceAssign => unreachable!(),
+        };
+        self.write_indent();
+        self.out.push_str(&format!("{t} {op_str} {v}\n"));
+        Ok(())
+    }
+
+    fn emit_return_match(&mut self, subject: &Expr, arms: &[MatchArm]) -> Result<(), TranspileError> {
+        let expected = self.current_return_type.clone();
+        let has_default = arms.iter().any(|a| a.conds.is_none());
+        if matches!(subject, Expr::Bool(true, _)) {
+            // `match (true)` -> if / elif / else chain
+            for (idx, arm) in arms.iter().enumerate() {
+                self.write_indent();
+                match &arm.conds {
+                    Some(conds) => {
+                        let cond_strs: Result<Vec<String>, _> = conds
+                            .iter()
+                            .map(|c| self.render_expr(c, None))
+                            .collect();
+                        let joined = cond_strs?.join(" or ");
+                        let kw = if idx == 0 { "if" } else { "elif" };
+                        self.out.push_str(&format!("{kw} {joined}:\n"));
+                    }
+                    None => {
+                        self.out.push_str("else:\n");
+                    }
+                }
+                self.indent += 1;
+                self.write_indent();
+                let val = self.render_expr(&arm.body, expected.as_ref())?;
+                self.out.push_str(&format!("return {val}\n"));
+                self.indent -= 1;
+            }
+            if !has_default {
+                self.write_indent();
+                self.out.push_str("else:\n");
+                self.indent += 1;
+                self.write_indent();
+                self.out.push_str("push_error(\"Unhandled match case\")\n");
+                self.write_indent();
+                let fallback = default_value_for_type(expected.as_ref(), &self.symbols);
+                self.out.push_str(&format!("return {fallback}\n"));
+                self.indent -= 1;
+            }
+            return Ok(());
+        }
+
+        // Value match -> GDScript `match` statement
+        let subj_str = self.render_expr(subject, None)?;
+        self.write_indent();
+        self.out.push_str(&format!("match {subj_str}:\n"));
+        self.indent += 1;
+        for arm in arms {
+            self.write_indent();
+            match &arm.conds {
+                Some(conds) => {
+                    let pats: Result<Vec<String>, _> = conds
+                        .iter()
+                        .map(|c| self.render_expr(c, None))
+                        .collect();
+                    self.out.push_str(&format!("{}:\n", pats?.join(", ")));
+                }
+                None => {
+                    self.out.push_str("_:\n");
+                }
+            }
+            self.indent += 1;
+            self.write_indent();
+            let val = self.render_expr(&arm.body, expected.as_ref())?;
+            self.out.push_str(&format!("return {val}\n"));
+            self.indent -= 1;
+        }
+        // GDScript `match` does not perform exhaustiveness analysis on enums; emit a fallback arm
+        // so exhaustive PHP `match` expressions compile cleanly in Godot 4.
+        if !has_default {
+            self.write_indent();
+            self.out.push_str("_:\n");
+            self.indent += 1;
+            self.write_indent();
+            self.out.push_str("push_error(\"Unhandled match case\")\n");
+            self.write_indent();
+            let fallback = default_value_for_type(expected.as_ref(), &self.symbols);
+            self.out.push_str(&format!("return {fallback}\n"));
+            self.indent -= 1;
+        }
+        self.indent -= 1;
+        Ok(())
+    }
+
+    fn emit_for_stmt(
+        &mut self,
+        init: Option<&Stmt>,
+        cond: Option<&Expr>,
+        update: Option<&Expr>,
+        body: &[Stmt],
+    ) -> Result<(), TranspileError> {
+        // Detect idiomatic `for ($i = $start; $i < $end; $i++)` -> `for i in range(start, end):`
+        if let Some((var_name, start_expr, end_expr, inclusive)) =
+            match_range_for(init, cond, update)
+        {
+            let start_s = self.render_expr(start_expr, None)?;
+            let end_s = self.render_expr(end_expr, None)?;
+            let range_end = if inclusive {
+                format!("({end_s}) + 1")
+            } else {
+                end_s
+            };
+            self.write_indent();
+            self.out
+                .push_str(&format!("for {var_name} in range({start_s}, {range_end}):\n"));
+            self.indent += 1;
+            self.push_scope();
+            self.declare_var(var_name, Some(TypeExpr::Named("int".to_string())));
+            self.emit_stmts(body)?;
+            self.pop_scope();
+            self.indent -= 1;
+            return Ok(());
+        }
+
+        // General fallback: init; while cond: body; update
+        self.push_scope();
+        if let Some(init_stmt) = init {
+            self.emit_stmt(init_stmt)?;
+        }
+        let cond_str = match cond {
+            Some(c) => self.render_expr(c, None)?,
+            None => "true".to_string(),
+        };
+        self.write_indent();
+        self.out.push_str(&format!("while {cond_str}:\n"));
+        self.indent += 1;
+        self.emit_stmts(body)?;
+        if let Some(upd) = update {
+            let upd_stmt = Stmt::Expr(upd.clone(), upd.span());
+            self.emit_stmt(&upd_stmt)?;
+        }
+        self.indent -= 1;
+        self.pop_scope();
+        Ok(())
+    }
+
+    // =========================================================================
+    // Expression Code Generation
+    // =========================================================================
+
+    fn render_expr(
+        &self,
+        expr: &Expr,
+        expected_type: Option<&TypeExpr>,
+    ) -> Result<String, TranspileError> {
+        self.render_expr_multiline(expr, expected_type, self.indent)
+    }
+
+    fn render_expr_multiline(
+        &self,
+        expr: &Expr,
+        expected_type: Option<&TypeExpr>,
+        base_indent: usize,
+    ) -> Result<String, TranspileError> {
+        match expr {
+            Expr::Int(v, _) | Expr::Float(v, _) => Ok(v.clone()),
+            Expr::Str(s, _) => Ok(escape_gd_string(s)),
+            Expr::Bool(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
+            Expr::Null(_) => Ok("null".to_string()),
+            Expr::Var(name, _) => Ok(name.clone()),
+            Expr::Ident(name, _) => Ok(map_class_name(name).to_string()),
+            Expr::This(_) => Ok("self".to_string()),
+            Expr::SelfRef(_) => Ok("self".to_string()),
+            Expr::ParentRef(_) => Ok("super".to_string()),
+            Expr::Placeholder(sp) => Err(TranspileError::codegen(
+                "Unexpected standalone placeholder `?` outside call arguments",
+                Some(*sp),
+            )),
+            Expr::ArrayLit { items, .. } => {
+                self.render_array_lit(items, expected_type, base_indent)
+            }
+            Expr::Unary { op, expr, .. } => {
+                let inner = self.render_expr(expr, None)?;
+                let needs_parens = matches!(
+                    expr.as_ref(),
+                    Expr::Binary { .. } | Expr::Ternary { .. } | Expr::Coalesce { .. }
+                );
+                let inner = if needs_parens {
+                    format!("({inner})")
+                } else {
+                    inner
+                };
+                match op {
+                    UnaryOp::Neg => Ok(format!("-{inner}")),
+                    UnaryOp::Not => Ok(format!("not {inner}")),
+                    UnaryOp::BitNot => Ok(format!("~{inner}")),
+                }
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let prec = bin_prec(*op);
+                let l = self.render_bin_operand(left, prec, false)?;
+                let r = self.render_bin_operand(right, prec, true)?;
+                let op_str = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "%",
+                    BinaryOp::Pow => "**",
+                    BinaryOp::Concat => "+",
+                    BinaryOp::Eq => "==",
+                    BinaryOp::Neq => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Le => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Ge => ">=",
+                    BinaryOp::And => "and",
+                    BinaryOp::Or => "or",
+                    BinaryOp::BitAnd => "&",
+                    BinaryOp::BitOr => "|",
+                    BinaryOp::BitXor => "^",
+                    BinaryOp::Shl => "<<",
+                    BinaryOp::Shr => ">>",
+                };
+                Ok(format!("{l} {op_str} {r}"))
+            }
+            Expr::Cast { ty, expr, .. } => {
+                let inner = self.render_expr(expr, None)?;
+                let func = match ty.as_str() {
+                    "int" => "int",
+                    "float" => "float",
+                    "bool" => "bool",
+                    "string" => "str",
+                    other => other,
+                };
+                Ok(format!("{func}({inner})"))
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let c = self.render_expr(cond, None)?;
+                let t = self.render_expr(then_expr, expected_type)?;
+                let e = self.render_expr(else_expr, expected_type)?;
+                Ok(format!("{t} if {c} else {e}"))
+            }
+            Expr::Coalesce { left, right, .. } => {
+                // `$dict[$k] ?? $def` -> `dict.get(k, def)`
+                if let Expr::Index { target, index, .. } = left.as_ref() {
+                    let t = self.render_expr(target, None)?;
+                    let k = self.render_expr(index, None)?;
+                    let d = self.render_expr(right, expected_type)?;
+                    return Ok(format!("{t}.get({k}, {d})"));
+                }
+                // `$x ?? $def` -> `x if x != null else def` (or IIFE for complex expr)
+                let d = self.render_expr(right, expected_type)?;
+                if is_simple_var_or_prop(left) {
+                    let l = self.render_expr(left, expected_type)?;
+                    Ok(format!("({l} if {l} != null else {d})"))
+                } else {
+                    let l = self.render_expr(left, expected_type)?;
+                    Ok(format!(
+                        "(func(__v): return __v if __v != null else {d}).call({l})"
+                    ))
+                }
+            }
+            Expr::Pipe { left, right, .. } => self.render_pipe(left, right),
+            Expr::Index { target, index, .. } => {
+                let t = self.render_expr(target, None)?;
+                let i = self.render_expr(index, None)?;
+                Ok(format!("{t}[{i}]"))
+            }
+            Expr::PropAccess { target, prop, .. } => {
+                let t = self.render_expr(target, None)?;
+                Ok(format!("{t}.{prop}"))
+            }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                ..
+            } => self.render_method_call(target, method, args),
+            Expr::StaticAccess { class, member, .. } => match class.as_ref() {
+                Expr::SelfRef(_) => Ok(member.clone()),
+                Expr::ParentRef(_) => Ok(format!("super.{member}")),
+                other => {
+                    let c = self.render_expr(other, None)?;
+                    Ok(format!("{c}.{member}"))
+                }
+            },
+            Expr::StaticCall {
+                class,
+                method,
+                args,
+                ..
+            } => {
+                if has_placeholder(args) {
+                    let target_prefix = match class.as_ref() {
+                        Expr::SelfRef(_) => method.clone(),
+                        Expr::ParentRef(_) => format!("super.{method}"),
+                        other => format!("{}.{method}", self.render_expr(other, None)?),
+                    };
+                    return self.render_pfa(&target_prefix, args);
+                }
+                let rendered_args = self.render_args(args)?;
+                match class.as_ref() {
+                    Expr::SelfRef(_) => Ok(format!("{method}({rendered_args})")),
+                    Expr::ParentRef(_) => Ok(format!("super.{method}({rendered_args})")),
+                    other => {
+                        let c = self.render_expr(other, None)?;
+                        Ok(format!("{c}.{method}({rendered_args})"))
+                    }
+                }
+            }
+            Expr::Call { callee, args, .. } => self.render_call(callee, args, expected_type),
+            Expr::FirstClassCallable { target, .. } => self.render_expr(target, None),
+            Expr::ArrowFn {
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                let mut ps = Vec::new();
+                for p in params {
+                    let ann = p
+                        .ty
+                        .as_ref()
+                        .and_then(|t| render_gd_type(t, &self.symbols))
+                        .map(|t| format!(": {t}"))
+                        .unwrap_or_default();
+                    ps.push(format!("{}{ann}", p.name));
+                }
+                let ret_ann = return_type
+                    .as_ref()
+                    .and_then(|t| render_gd_type(t, &self.symbols))
+                    .map(|t| format!(" -> {t}"))
+                    .unwrap_or_default();
+                let b = self.render_expr(body, return_type.as_ref())?;
+                Ok(format!("func({}){ret_ann}: return {b}", ps.join(", ")))
+            }
+            Expr::Match { subject, arms, .. } => self.render_match_expr(subject, arms, expected_type),
+            Expr::New { class, args, .. } => {
+                if class == "GDDictionary" && args.is_empty() {
+                    return Ok("{}".to_string());
+                }
+                if class == "GDArray" && args.is_empty() {
+                    return Ok("[]".to_string());
+                }
+                let gd_class = map_class_name(class);
+                let rendered_args = self.render_args(args)?;
+                Ok(format!("{gd_class}.new({rendered_args})"))
+            }
+            Expr::PostfixInc { target, is_dec, .. } => {
+                let t = self.render_expr(target, None)?;
+                let op = if *is_dec { "-=" } else { "+=" };
+                Ok(format!("{t} {op} 1"))
+            }
+            Expr::AssignExpr {
+                target, op, value, ..
+            } => {
+                let t = self.render_expr(target, None)?;
+                let v = self.render_expr(value, None)?;
+                let op_str = match op {
+                    AssignOp::Assign => "=",
+                    AssignOp::AddAssign => "+=",
+                    AssignOp::SubAssign => "-=",
+                    AssignOp::MulAssign => "*=",
+                    AssignOp::DivAssign => "/=",
+                    AssignOp::ModAssign => "%=",
+                    AssignOp::ConcatAssign => "+=",
+                    AssignOp::CoalesceAssign => "=",
+                };
+                Ok(format!("{t} {op_str} {v}"))
+            }
+        }
+    }
+
+    fn render_array_lit(
+        &self,
+        items: &[ArrayItem],
+        expected_type: Option<&TypeExpr>,
+        base_indent: usize,
+    ) -> Result<String, TranspileError> {
+        if items.is_empty() {
+            if expected_type.is_some_and(|t| t.is_dictionary_like()) {
+                return Ok("{}".to_string());
+            }
+            return Ok("[]".to_string());
+        }
+
+        let is_dict = items.iter().any(|item| item.key.is_some());
+        if is_dict {
+            let val_expected = expected_type.and_then(|t| t.dict_value_type());
+            let multiline = items.len() >= 3
+                || items
+                    .iter()
+                    .any(|it| matches!(it.value, Expr::ArrayLit { ref items, .. } if !items.is_empty()));
+            if multiline {
+                let inner_indent = "\t".repeat(base_indent + 1);
+                let close_indent = "\t".repeat(base_indent);
+                let mut parts = Vec::new();
+                for item in items {
+                    let k = match &item.key {
+                        Some(ke) => self.render_expr(ke, None)?,
+                        None => "null".to_string(),
+                    };
+                    let v = self.render_expr_multiline(&item.value, val_expected, base_indent + 1)?;
+                    parts.push(format!("{inner_indent}{k}: {v}"));
+                }
+                Ok(format!("{{\n{}\n{close_indent}}}", parts.join(",\n")))
+            } else {
+                let mut parts = Vec::new();
+                for item in items {
+                    let k = match &item.key {
+                        Some(ke) => self.render_expr(ke, None)?,
+                        None => "null".to_string(),
+                    };
+                    let v = self.render_expr(&item.value, val_expected)?;
+                    parts.push(format!("{k}: {v}"));
+                }
+                Ok(format!("{{{}}}", parts.join(", ")))
+            }
+        } else {
+            let elem_expected = expected_type.and_then(|t| t.array_element_type());
+            let mut parts = Vec::new();
+            for item in items {
+                parts.push(self.render_expr(&item.value, elem_expected)?);
+            }
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+    }
+
+    fn render_call(
+        &self,
+        callee: &Expr,
+        args: &[Expr],
+        expected_type: Option<&TypeExpr>,
+    ) -> Result<String, TranspileError> {
+        if let Expr::Ident(name, _) = callee {
+            // Godot & PhunGD helper functions (zero-cost macros)
+            match name.as_str() {
+                "await" if args.len() == 1 => {
+                    let inner = self.render_expr(&args[0], None)?;
+                    return Ok(format!("await {inner}"));
+                }
+                "node" if args.len() == 1 => {
+                    if let Expr::Str(path, _) = &args[0] {
+                        return Ok(format!("${path}"));
+                    }
+                    let inner = self.render_expr(&args[0], None)?;
+                    return Ok(format!("get_node({inner})"));
+                }
+                "unique_node" if args.len() == 1 => {
+                    if let Expr::Str(path, _) = &args[0] {
+                        return Ok(format!("%{path}"));
+                    }
+                    let inner = self.render_expr(&args[0], None)?;
+                    return Ok(format!("get_node(\"%\" + str({inner}))"));
+                }
+                "sname" if args.len() == 1 => {
+                    if let Expr::Str(s, _) = &args[0] {
+                        return Ok(format!("&{}", escape_gd_string(s)));
+                    }
+                    let inner = self.render_expr(&args[0], None)?;
+                    return Ok(format!("StringName({inner})"));
+                }
+                "npath" if args.len() == 1 => {
+                    if let Expr::Str(s, _) = &args[0] {
+                        return Ok(format!("^{}", escape_gd_string(s)));
+                    }
+                    let inner = self.render_expr(&args[0], None)?;
+                    return Ok(format!("NodePath({inner})"));
+                }
+                "preload" if args.len() == 1 => {
+                    let inner = self.render_expr(&args[0], None)?;
+                    return Ok(format!("preload({inner})"));
+                }
+                "collect" => {
+                    if args.is_empty() {
+                        return Ok("[]".to_string());
+                    }
+                    return self.render_expr(&args[0], expected_type);
+                }
+                "dict" => {
+                    if args.is_empty() {
+                        return Ok("{}".to_string());
+                    }
+                    let dict_ty = TypeExpr::Named("GDDictionary".to_string());
+                    let eff_ty = expected_type.unwrap_or(&dict_ty);
+                    return self.render_expr(&args[0], Some(eff_ty));
+                }
+                "str" if args.len() == 1 => {
+                    let inner = self.render_expr(&args[0], None)?;
+                    let already_string = matches!(
+                        self.infer_expr_type(&args[0]),
+                        Some(TypeExpr::Named(ref n)) if n == "string" || n == "GDString"
+                    );
+                    if already_string {
+                        if matches!(
+                            args[0],
+                            Expr::Binary { .. }
+                                | Expr::Unary { .. }
+                                | Expr::Ternary { .. }
+                                | Expr::Coalesce { .. }
+                        ) {
+                            return Ok(format!("({inner})"));
+                        }
+                        return Ok(inner);
+                    }
+                    return Ok(format!("str({inner})"));
+                }
+                // Allowed PHP standard functions with GDScript native equivalents
+                "sprintf" if !args.is_empty() => {
+                    let fmt = self.render_expr(&args[0], None)?;
+                    let rest: Result<Vec<String>, _> =
+                        args[1..].iter().map(|a| self.render_expr(a, None)).collect();
+                    return Ok(format!("{fmt} % [{}]", rest?.join(", ")));
+                }
+                "intdiv" if args.len() == 2 => {
+                    let a = render_as_int(self, &args[0])?;
+                    let b = render_as_int(self, &args[1])?;
+                    return Ok(format!("{a} / {b}"));
+                }
+                // Forbidden PHP global array/string functions
+                other if is_forbidden_array_fn(other) => {
+                    return Err(TranspileError::unsupported(
+                        format!(
+                            "`{other}()` is not supported in PhunGD; use GDArray / GDDictionary methods (e.g. `->size()`, `->map()`, `->filter()`) or `collect()` instead"
+                        ),
+                        callee.span(),
+                    ));
+                }
+                other if is_forbidden_string_fn(other) => {
+                    return Err(TranspileError::unsupported(
+                        format!(
+                            "`{other}()` is not supported in PhunGD; use `str($x)->...` Godot String methods (e.g. `str($s)->begins_with(...)`, `str($s)->split(...)`, `str($s)->strip_edges()`) instead"
+                        ),
+                        callee.span(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let callee_str = self.render_expr(callee, None)?;
+        let invoke_prefix = if is_callable_expr(callee) {
+            if needs_parens_for_call(callee) {
+                format!("({callee_str}).call")
+            } else {
+                format!("{callee_str}.call")
+            }
+        } else {
+            callee_str
+        };
+
+        if has_placeholder(args) {
+            return self.render_pfa(&invoke_prefix, args);
+        }
+
+        let rendered_args = self.render_args(args)?;
+        Ok(format!("{invoke_prefix}({rendered_args})"))
+    }
+
+    fn render_method_call(
+        &self,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<String, TranspileError> {
+        if has_placeholder(args) {
+            let t = self.render_expr(target, None)?;
+            return self.render_pfa(&format!("{t}.{method}"), args);
+        }
+
+        let t = self.render_expr(target, None)?;
+
+        // Zero-cost Collection helper methods (SPEC.md section 7)
+        match method {
+            "sum" if args.is_empty() => {
+                return Ok(format!(
+                    "float({t}.reduce(func(__acc, __x): return __acc + float(__x), 0.0))"
+                ));
+            }
+            "avg" if args.is_empty() => {
+                if is_simple_var_or_prop(target) {
+                    return Ok(format!(
+                        "(-1.0 if {t}.is_empty() else float({t}.reduce(func(__acc, __x): return __acc + float(__x), 0.0)) / float({t}.size()))"
+                    ));
+                }
+                return Ok(format!(
+                    "(func(__arr: Array) -> float: return -1.0 if __arr.is_empty() else float(__arr.reduce(func(__acc, __x): return __acc + float(__x), 0.0)) / float(__arr.size())).call({t})"
+                ));
+            }
+            "count" if args.is_empty() => {
+                return Ok(format!("{t}.size()"));
+            }
+            "count" if args.len() == 1 => {
+                let pred = self.render_expr(&args[0], None)?;
+                return Ok(format!("{t}.filter({pred}).size()"));
+            }
+            "pluck" if args.len() == 1 => {
+                let key = self.render_expr(&args[0], None)?;
+                return Ok(format!("{t}.map(func(__x): return __x.get({key}))"));
+            }
+            "first" if args.len() == 1 || args.len() == 2 => {
+                let pred = self.render_expr(&args[0], None)?;
+                let def = if args.len() == 2 {
+                    self.render_expr(&args[1], None)?
+                } else {
+                    "null".to_string()
+                };
+                return Ok(format!(
+                    "(func(__arr: Array, __fn: Callable): for __x in __arr:\n\tif __fn.call(__x):\n\t\treturn __x\nreturn {def}).call({t}, {pred})"
+                ));
+            }
+            _ => {}
+        }
+
+        let rendered_args = self.render_args(args)?;
+        Ok(format!("{t}.{method}({rendered_args})"))
+    }
+
+    /// PHP 8.6 Partial Function Application (PFA)
+    fn render_pfa(&self, callee_str: &str, args: &[Expr]) -> Result<String, TranspileError> {
+        let mut param_names = Vec::new();
+        let mut call_args = Vec::new();
+        let mut captured_params = Vec::new();
+        let mut captured_values = Vec::new();
+
+        for arg in args {
+            if matches!(arg, Expr::Placeholder(_)) {
+                let p = format!("__p{}", param_names.len());
+                param_names.push(p.clone());
+                call_args.push(p);
+            } else if is_trivial_literal_or_var(arg) {
+                call_args.push(self.render_expr(arg, None)?);
+            } else {
+                // Capture non-trivial eager arguments into temporary bindings to match PHP 8.6 semantics
+                let c = format!("__c{}", captured_params.len());
+                captured_params.push(c.clone());
+                captured_values.push(self.render_expr(arg, None)?);
+                call_args.push(c);
+            }
+        }
+
+        let inner_lambda = format!(
+            "func({}): return {callee_str}({})",
+            param_names.join(", "),
+            call_args.join(", ")
+        );
+
+        if captured_params.is_empty() {
+            Ok(format!("({inner_lambda})"))
+        } else {
+            Ok(format!(
+                "(func({}): return ({inner_lambda})).call({})",
+                captured_params.join(", "),
+                captured_values.join(", ")
+            ))
+        }
+    }
+
+    /// PHP 8.5+ Pipe operator `|>`
+    fn render_pipe(&self, left: &Expr, right: &Expr) -> Result<String, TranspileError> {
+        // Optimize `$x |> f(?, 10)` -> `f(x, 10)` when right side has a single placeholder
+        match right {
+            Expr::Call { callee, args, span } if count_placeholders(args) == 1 => {
+                let substituted = substitute_placeholder(args, left);
+                return self.render_expr(
+                    &Expr::Call {
+                        callee: callee.clone(),
+                        args: substituted,
+                        span: *span,
+                    },
+                    None,
+                );
+            }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                span,
+            } if count_placeholders(args) == 1 => {
+                let substituted = substitute_placeholder(args, left);
+                return self.render_expr(
+                    &Expr::MethodCall {
+                        target: target.clone(),
+                        method: method.clone(),
+                        args: substituted,
+                        span: *span,
+                    },
+                    None,
+                );
+            }
+            Expr::StaticCall {
+                class,
+                method,
+                args,
+                span,
+            } if count_placeholders(args) == 1 => {
+                let substituted = substitute_placeholder(args, left);
+                return self.render_expr(
+                    &Expr::StaticCall {
+                        class: class.clone(),
+                        method: method.clone(),
+                        args: substituted,
+                        span: *span,
+                    },
+                    None,
+                );
+            }
+            Expr::FirstClassCallable { target, span } => match target.as_ref() {
+                Expr::PropAccess { target: obj, prop, .. } => {
+                    return self.render_expr(
+                        &Expr::MethodCall {
+                            target: obj.clone(),
+                            method: prop.clone(),
+                            args: vec![left.clone()],
+                            span: *span,
+                        },
+                        None,
+                    );
+                }
+                Expr::StaticAccess { class, member, .. } => {
+                    return self.render_expr(
+                        &Expr::StaticCall {
+                            class: class.clone(),
+                            method: member.clone(),
+                            args: vec![left.clone()],
+                            span: *span,
+                        },
+                        None,
+                    );
+                }
+                other => {
+                    return self.render_expr(
+                        &Expr::Call {
+                            callee: Box::new(other.clone()),
+                            args: vec![left.clone()],
+                            span: *span,
+                        },
+                        None,
+                    );
+                }
+            },
+            _ => {}
+        }
+
+        let l = self.render_expr(left, None)?;
+        let r = self.render_expr(right, None)?;
+        if is_simple_var_or_prop(right) {
+            Ok(format!("{r}.call({l})"))
+        } else {
+            Ok(format!("({r}).call({l})"))
+        }
+    }
+
+    fn render_match_expr(
+        &self,
+        subject: &Expr,
+        arms: &[MatchArm],
+        expected_type: Option<&TypeExpr>,
+    ) -> Result<String, TranspileError> {
+        // Match used inside an expression -> IIFE lambda
+        let mut sub = Codegen::with_symbols(&self.symbols);
+        sub.current_return_type = expected_type.cloned();
+        sub.indent = 1;
+        sub.emit_return_match(subject, arms)?;
+        let body = sub.out.trim_end();
+        Ok(format!("(func():\n{body}\n).call()"))
+    }
+
+    fn render_args(&self, args: &[Expr]) -> Result<String, TranspileError> {
+        let rendered: Result<Vec<String>, _> =
+            args.iter().map(|a| self.render_expr(a, None)).collect();
+        Ok(rendered?.join(", "))
+    }
+
+    fn render_bin_operand(
+        &self,
+        expr: &Expr,
+        parent_prec: u8,
+        is_right: bool,
+    ) -> Result<String, TranspileError> {
+        let s = self.render_expr(expr, None)?;
+        let needs_parens = match expr {
+            Expr::Binary { op, .. } => {
+                let p = bin_prec(*op);
+                p < parent_prec || (is_right && p == parent_prec)
+            }
+            Expr::Ternary { .. } | Expr::AssignExpr { .. } => true,
+            _ => false,
+        };
+        if needs_parens {
+            Ok(format!("({s})"))
+        } else {
+            Ok(s)
+        }
+    }
+
+    // =========================================================================
+    // Static Type Inference (Local Variable Typing)
+    // =========================================================================
+
+    fn infer_expr_type(&self, expr: &Expr) -> Option<TypeExpr> {
+        match expr {
+            Expr::Int(_, _) => Some(TypeExpr::Named("int".to_string())),
+            Expr::Float(_, _) => Some(TypeExpr::Named("float".to_string())),
+            Expr::Str(_, _) => Some(TypeExpr::Named("string".to_string())),
+            Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
+            Expr::Null(_) => None,
+            Expr::Var(name, _) => self.lookup_var_type(name).cloned(),
+            Expr::Cast { ty, .. } => Some(TypeExpr::Named(ty.clone())),
+            Expr::Unary { op, expr, .. } => match op {
+                UnaryOp::Not => Some(TypeExpr::Named("bool".to_string())),
+                UnaryOp::BitNot => Some(TypeExpr::Named("int".to_string())),
+                UnaryOp::Neg => self.infer_expr_type(expr),
+            },
+            Expr::Binary {
+                op, left, right, ..
+            } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::And
+                | BinaryOp::Or => Some(TypeExpr::Named("bool".to_string())),
+                BinaryOp::Concat => Some(TypeExpr::Named("string".to_string())),
+                BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+                | BinaryOp::Mod => Some(TypeExpr::Named("int".to_string())),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
+                    let lt = self.infer_expr_type(left)?;
+                    let rt = self.infer_expr_type(right)?;
+                    match (lt, rt) {
+                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
+                            if a == "int" && b == "int" =>
+                        {
+                            Some(TypeExpr::Named("int".to_string()))
+                        }
+                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
+                            if (a == "float" || b == "float")
+                                && (a == "int" || a == "float")
+                                && (b == "int" || b == "float") =>
+                        {
+                            Some(TypeExpr::Named("float".to_string()))
+                        }
+                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
+                            if *op == BinaryOp::Add && a == "string" && b == "string" =>
+                        {
+                            Some(TypeExpr::Named("string".to_string()))
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            Expr::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let tt = self.infer_expr_type(then_expr)?;
+                let et = self.infer_expr_type(else_expr)?;
+                if tt == et {
+                    Some(tt)
+                } else if matches!(
+                    (&tt, &et),
+                    (TypeExpr::Named(a), TypeExpr::Named(b))
+                        if (a == "float" && b == "int") || (a == "int" && b == "float")
+                ) {
+                    Some(TypeExpr::Named("float".to_string()))
+                } else {
+                    None
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                if has_placeholder(args) {
+                    return Some(TypeExpr::Named("Callable".to_string()));
+                }
+                if let Expr::Ident(name, _) = callee.as_ref() {
+                    match name.as_str() {
+                        "sprintf" | "str" => Some(TypeExpr::Named("string".to_string())),
+                        "intdiv" | "typeof" => Some(TypeExpr::Named("int".to_string())),
+                        "dict" => Some(TypeExpr::Named("GDDictionary".to_string())),
+                        "collect" => Some(TypeExpr::Named("GDArray".to_string())),
+                        "sname" => Some(TypeExpr::Named("StringName".to_string())),
+                        "npath" => Some(TypeExpr::Named("NodePath".to_string())),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::MethodCall {
+                target,
+                method,
+                args,
+                ..
+            } => {
+                if has_placeholder(args) {
+                    return Some(TypeExpr::Named("Callable".to_string()));
+                }
+                if matches!(target.as_ref(), Expr::This(_)) {
+                    if let Some(ret) = self.method_return_types.get(method) {
+                        return Some(ret.clone());
+                    }
+                }
+                match method.as_str() {
+                    "sum" | "avg" | "to_float" => Some(TypeExpr::Named("float".to_string())),
+                    "count" | "size" | "length" | "find" | "rfind" | "to_int" => {
+                        Some(TypeExpr::Named("int".to_string()))
+                    }
+                    "is_empty" | "has" | "any" | "all" | "begins_with" | "ends_with"
+                    | "contains" | "containsn" => Some(TypeExpr::Named("bool".to_string())),
+                    "split" | "rsplit" => Some(TypeExpr::Named("PackedStringArray".to_string())),
+                    "strip_edges" | "strip_escapes" | "trim_prefix" | "trim_suffix"
+                    | "to_lower" | "to_upper" | "replace" | "replacen" | "substr" | "left"
+                    | "right" | "pad_zeros" | "pad_decimals" | "lpad" | "rpad" | "join"
+                    | "repeat" => Some(TypeExpr::Named("string".to_string())),
+                    "keys" | "values" | "filter" | "map" | "pluck" => {
+                        Some(TypeExpr::Named("GDArray".to_string()))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::StaticCall {
+                class,
+                method,
+                args,
+                ..
+            } => {
+                if has_placeholder(args) {
+                    return Some(TypeExpr::Named("Callable".to_string()));
+                }
+                match class.as_ref() {
+                    Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
+                    Expr::Ident(cls, _) => {
+                        self.symbols.class_methods.get(&(cls.clone(), method.clone())).cloned()
+                    }
+                    _ => None,
+                }
+            }
+            Expr::PropAccess { target, prop, .. } => {
+                if matches!(target.as_ref(), Expr::This(_)) {
+                    self.prop_types.get(prop).cloned()
+                } else {
+                    None
+                }
+            }
+            Expr::StaticAccess { class, member, .. } => match class.as_ref() {
+                Expr::SelfRef(_) => self.const_types.get(member).cloned(),
+                Expr::Ident(cls, _) if self.symbols.get_enum(cls).is_some() => {
+                    Some(TypeExpr::Named(cls.clone()))
+                }
+                _ => None,
+            },
+            Expr::ArrowFn { .. } | Expr::FirstClassCallable { .. } => {
+                Some(TypeExpr::Named("Callable".to_string()))
+            }
+            Expr::Pipe { right, .. } => match right.as_ref() {
+                Expr::MethodCall { target, method, .. } => {
+                    if matches!(target.as_ref(), Expr::This(_)) {
+                        self.method_return_types.get(method).cloned()
+                    } else {
+                        None
+                    }
+                }
+                Expr::StaticCall { class, method, .. } => match class.as_ref() {
+                    Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
+                    Expr::Ident(cls, _) => {
+                        self.symbols.class_methods.get(&(cls.clone(), method.clone())).cloned()
+                    }
+                    _ => None,
+                },
+                Expr::FirstClassCallable { target, .. } => match target.as_ref() {
+                    Expr::PropAccess { target: obj, prop, .. }
+                        if matches!(obj.as_ref(), Expr::This(_)) =>
+                    {
+                        self.method_return_types.get(prop).cloned()
+                    }
+                    Expr::StaticAccess { class, member, .. } => match class.as_ref() {
+                        Expr::SelfRef(_) => self.method_return_types.get(member).cloned(),
+                        Expr::Ident(cls, _) => {
+                            self.symbols.class_methods.get(&(cls.clone(), member.clone())).cloned()
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                Expr::ArrowFn { return_type, .. } => return_type.clone(),
+                _ => None,
+            },
+            Expr::Match { arms, .. } => {
+                let first = self.infer_expr_type(&arms.first()?.body)?;
+                if arms
+                    .iter()
+                    .skip(1)
+                    .all(|a| self.infer_expr_type(&a.body).as_ref() == Some(&first))
+                {
+                    Some(first)
+                } else {
+                    None
+                }
+            }
+            Expr::ArrayLit { items, .. } if !items.is_empty() => {
+                if items.iter().any(|i| i.key.is_some()) {
+                    Some(TypeExpr::Named("GDDictionary".to_string()))
+                } else {
+                    Some(TypeExpr::Named("GDArray".to_string()))
+                }
+            }
+            Expr::New { class, .. } => Some(TypeExpr::Named(class.clone())),
+            _ => None,
+        }
+    }
+
+    fn infer_iterable_element_type(&self, iter: &Expr) -> Option<TypeExpr> {
+        if let Expr::ArrayLit { items, .. } = iter {
+            if !items.is_empty() && items.iter().all(|i| i.key.is_none()) {
+                let first = self.infer_expr_type(&items[0].value)?;
+                if items
+                    .iter()
+                    .skip(1)
+                    .all(|i| self.infer_expr_type(&i.value).as_ref() == Some(&first))
+                {
+                    return Some(first);
+                }
+            }
+        }
+        None
+    }
+
+    // =========================================================================
+    // Scope & Formatting Utilities
+    // =========================================================================
+
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out.push('\t');
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declare_var(&mut self, name: &str, ty: Option<TypeExpr>) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name.to_string(), ty);
+        }
+    }
+
+    fn is_var_declared(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|s| s.contains_key(name))
+    }
+
+    fn lookup_var_type(&self, name: &str) -> Option<&TypeExpr> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name).and_then(|t| t.as_ref()))
+    }
+}
+
+impl Default for Codegen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// =============================================================================
+// Helper Functions
+// =============================================================================
+
+fn is_signal_method(m: &MethodDecl) -> bool {
+    m.attributes.iter().any(|a| a.name == "Signal")
+}
+
+fn map_class_name(name: &str) -> &str {
+    match name {
+        "GDObject" => "Object",
+        "GDArray" => "Array",
+        "GDDictionary" => "Dictionary",
+        "GDString" => "String",
+        other => other,
+    }
+}
+
+fn resolve_member_type(php_ty: Option<&TypeExpr>, doc_ty: Option<&TypeExpr>) -> Option<TypeExpr> {
+    // Prefer PHPDoc when it provides richer generic information
+    match (doc_ty, php_ty) {
+        (Some(d), _) => Some(d.clone()),
+        (None, Some(p)) => Some(p.clone()),
+        (None, None) => None,
+    }
+}
+
+/// Convert a PhunGD TypeExpr into a GDScript type annotation.
+/// Returns `None` for Variant (`mixed`, unrepresentable unions, nullable primitives).
+fn render_gd_type(ty: &TypeExpr, symbols: &SymbolTable) -> Option<String> {
+    match ty {
+        TypeExpr::Named(n) => match n.as_str() {
+            "int" => Some("int".to_string()),
+            "float" => Some("float".to_string()),
+            "bool" => Some("bool".to_string()),
+            "void" => Some("void".to_string()),
+            "string" | "GDString" => Some("String".to_string()),
+            "callable" | "Callable" => Some("Callable".to_string()),
+            "GDArray" => Some("Array".to_string()),
+            "GDDictionary" => Some("Dictionary".to_string()),
+            "GDObject" => Some("Object".to_string()),
+            "mixed" | "array" | "null" => None,
+            other => match symbols.get_enum(other) {
+                Some(EnumKind::Pure | EnumKind::Int) => Some(format!("{other}.Type")),
+                Some(EnumKind::String) => Some("String".to_string()),
+                None => Some(other.to_string()),
+            },
+        },
+        TypeExpr::Generic { name, args } => match name.as_str() {
+            "GDArray" => {
+                if args.len() == 1 && is_gd_simple_type(&args[0]) {
+                    render_gd_type(&args[0], symbols).map(|e| format!("Array[{e}]"))
+                } else {
+                    Some("Array".to_string())
+                }
+            }
+            "GDDictionary" => {
+                if args.len() == 2 && is_gd_simple_type(&args[0]) && is_gd_simple_type(&args[1]) {
+                    match (
+                        render_gd_type(&args[0], symbols),
+                        render_gd_type(&args[1], symbols),
+                    ) {
+                        (Some(k), Some(v)) => Some(format!("Dictionary[{k}, {v}]")),
+                        _ => Some("Dictionary".to_string()),
+                    }
+                } else {
+                    Some("Dictionary".to_string())
+                }
+            }
+            other => Some(map_class_name(other).to_string()),
+        },
+        TypeExpr::Nullable(inner) => {
+            // GDScript primitives cannot hold `null`, so erase type to Variant for nullable primitives
+            if is_gd_primitive(inner) {
+                None
+            } else {
+                render_gd_type(inner, symbols)
+            }
+        }
+        TypeExpr::Union(items) => {
+            // Normalize `GDDictionary|array` -> `Dictionary`, `GDArray|array` -> `Array`, `T|null` -> `Nullable(T)`
+            let non_null: Vec<&TypeExpr> = items
+                .iter()
+                .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "null"))
+                .collect();
+            let has_null = non_null.len() != items.len();
+            if non_null.len() == 1 {
+                if has_null && is_gd_primitive(non_null[0]) {
+                    return None;
+                }
+                return render_gd_type(non_null[0], symbols);
+            }
+            let non_array: Vec<&TypeExpr> = non_null
+                .iter()
+                .copied()
+                .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "array"))
+                .collect();
+            if non_array.len() == 1
+                && (non_array[0].is_dictionary_like() || non_array[0].is_array_like())
+            {
+                return render_gd_type(non_array[0], symbols);
+            }
+            None
+        }
+    }
+}
+
+/// For local variables initialized from an untyped expression (like `dict.get(...)`),
+/// avoid strict typed `Array[T]` / `Dictionary[K, V]` annotations that Godot 4 rejects at runtime
+/// when assigned an untyped `Array` / `Dictionary`.
+fn render_local_var_type(ty: &TypeExpr, init_expr: &Expr, symbols: &SymbolTable) -> Option<String> {
+    let from_untyped_source = matches!(
+        init_expr,
+        Expr::Coalesce { .. } | Expr::Index { .. } | Expr::Var(_, _)
+    );
+    if from_untyped_source {
+        match ty {
+            TypeExpr::Generic { name, .. } if name == "GDArray" => return Some("Array".to_string()),
+            TypeExpr::Generic { name, .. } if name == "GDDictionary" => {
+                return Some("Dictionary".to_string());
+            }
+            _ => {}
+        }
+    }
+    render_gd_type(ty, symbols)
+}
+
+fn default_value_for_type(ty: Option<&TypeExpr>, symbols: &SymbolTable) -> String {
+    let Some(t) = ty else {
+        return "null".to_string();
+    };
+    match t {
+        TypeExpr::Named(n) => match n.as_str() {
+            "int" => "0".to_string(),
+            "float" => "0.0".to_string(),
+            "bool" => "false".to_string(),
+            "string" | "GDString" => "\"\"".to_string(),
+            "GDArray" => "[]".to_string(),
+            "GDDictionary" => "{}".to_string(),
+            other => match symbols.get_enum(other) {
+                Some(EnumKind::Pure | EnumKind::Int) => format!("0 as {other}.Type"),
+                Some(EnumKind::String) => "\"\"".to_string(),
+                None => "null".to_string(),
+            },
+        },
+        TypeExpr::Generic { name, .. } => match name.as_str() {
+            "GDArray" => "[]".to_string(),
+            "GDDictionary" => "{}".to_string(),
+            _ => "null".to_string(),
+        },
+        _ => "null".to_string(),
+    }
+}
+
+fn is_forbidden_array_fn(name: &str) -> bool {
+    name.starts_with("array_") || matches!(name, "count" | "in_array" | "sizeof" | "sort" | "rsort" | "usort")
+}
+
+fn is_forbidden_string_fn(name: &str) -> bool {
+    name.starts_with("str_")
+        || matches!(
+            name,
+            "strlen"
+                | "substr"
+                | "strpos"
+                | "strrpos"
+                | "stripos"
+                | "strtolower"
+                | "strtoupper"
+                | "trim"
+                | "ltrim"
+                | "rtrim"
+                | "explode"
+                | "implode"
+                | "join"
+                | "ucfirst"
+                | "lcfirst"
+        )
+}
+
+fn is_callable_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Var(_, _)
+            | Expr::ArrowFn { .. }
+            | Expr::PropAccess { .. }
+            | Expr::Index { .. }
+            | Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::StaticCall { .. }
+            | Expr::FirstClassCallable { .. }
+            | Expr::Pipe { .. }
+    )
+}
+
+fn needs_parens_for_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::ArrowFn { .. } | Expr::Pipe { .. })
+}
+
+fn is_gd_simple_type(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Named(n) => !matches!(n.as_str(), "mixed" | "array" | "null" | "callable"),
+        _ => false,
+    }
+}
+
+fn is_gd_primitive(ty: &TypeExpr) -> bool {
+    matches!(
+        ty,
+        TypeExpr::Named(n) if matches!(n.as_str(), "int" | "float" | "bool" | "string" | "mixed")
+    )
+}
+
+fn bin_prec(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Or => 1,
+        BinaryOp::And => 2,
+        BinaryOp::BitOr => 3,
+        BinaryOp::BitXor => 4,
+        BinaryOp::BitAnd => 5,
+        BinaryOp::Eq | BinaryOp::Neq => 6,
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 7,
+        BinaryOp::Shl | BinaryOp::Shr => 8,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Concat => 9,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 10,
+        BinaryOp::Pow => 11,
+    }
+}
+
+fn is_simple_var_or_prop(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(_, _) | Expr::Ident(_, _) | Expr::This(_) => true,
+        Expr::PropAccess { target, .. } => is_simple_var_or_prop(target),
+        _ => false,
+    }
+}
+
+fn is_trivial_literal_or_var(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Int(_, _)
+            | Expr::Float(_, _)
+            | Expr::Str(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Null(_)
+            | Expr::Var(_, _)
+            | Expr::Ident(_, _)
+    )
+}
+
+fn has_placeholder(args: &[Expr]) -> bool {
+    args.iter().any(|a| matches!(a, Expr::Placeholder(_)))
+}
+
+fn count_placeholders(args: &[Expr]) -> usize {
+    args.iter()
+        .filter(|a| matches!(a, Expr::Placeholder(_)))
+        .count()
+}
+
+fn substitute_placeholder(args: &[Expr], replacement: &Expr) -> Vec<Expr> {
+    args.iter()
+        .map(|a| {
+            if matches!(a, Expr::Placeholder(_)) {
+                replacement.clone()
+            } else {
+                a.clone()
+            }
+        })
+        .collect()
+}
+
+fn match_range_for<'a>(
+    init: Option<&'a Stmt>,
+    cond: Option<&'a Expr>,
+    update: Option<&'a Expr>,
+) -> Option<(&'a str, &'a Expr, &'a Expr, bool)> {
+    let Stmt::Assign {
+        target: Expr::Var(init_var, _),
+        op: AssignOp::Assign,
+        value: start_expr,
+        ..
+    } = init?
+    else {
+        return None;
+    };
+
+    let Expr::Binary {
+        op,
+        left,
+        right: end_expr,
+        ..
+    } = cond?
+    else {
+        return None;
+    };
+
+    let inclusive = match op {
+        BinaryOp::Lt => false,
+        BinaryOp::Le => true,
+        _ => return None,
+    };
+
+    let Expr::Var(cond_var, _) = left.as_ref() else {
+        return None;
+    };
+    if cond_var != init_var {
+        return None;
+    }
+
+    let step_matches = match update? {
+        Expr::PostfixInc {
+            target,
+            is_dec: false,
+            ..
+        } => matches!(target.as_ref(), Expr::Var(v, _) if v == init_var),
+        Expr::AssignExpr {
+            target,
+            op: AssignOp::AddAssign,
+            value,
+            ..
+        } => {
+            matches!(target.as_ref(), Expr::Var(v, _) if v == init_var)
+                && matches!(value.as_ref(), Expr::Int(n, _) if n == "1")
+        }
+        _ => false,
+    };
+
+    if step_matches {
+        Some((init_var.as_str(), start_expr, end_expr, inclusive))
+    } else {
+        None
+    }
+}
+
+fn render_as_int(cg: &Codegen, expr: &Expr) -> Result<String, TranspileError> {
+    let s = cg.render_expr(expr, None)?;
+    match expr {
+        Expr::Int(_, _) => Ok(s),
+        Expr::Cast { ty, .. } if ty == "int" => Ok(s),
+        _ => Ok(format!("int({s})")),
+    }
+}
+
+fn escape_gd_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}

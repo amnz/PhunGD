@@ -1,0 +1,431 @@
+<?php
+
+class StatsManager extends RefCounted
+{
+    public const string SAVE_PATH = 'user://mogudoku_stats.json';
+    public const int TOTAL_STAGES = 30;
+    public const int DAILY_RADIUS = 4; // Width 9 (61 cells, 9 moles)
+
+    /** @var GDDictionary<string, GDDictionary<string, mixed>> */
+    public GDDictionary|array $data = [
+        'settings' => [
+            'auto_x' => false,
+            'haptics' => true,
+            'sfx' => true,
+            'last_hex_radius' => 3,
+            'seen_howto' => false,
+        ],
+        'hex_sizes' => [],
+        'hex_stages' => [],
+        'hex_daily' => [],
+        // Legacy square keys preserved on disk if present so nothing is destructively lost
+        'sizes' => [],
+        'stages' => [],
+        'daily' => [],
+    ];
+
+    public function load_data(): void
+    {
+        if (!FileAccess::file_exists(self::SAVE_PATH)) {
+            return;
+        }
+        /** @var ?FileAccess $file */
+        $file = FileAccess::open(self::SAVE_PATH, FileAccess::READ);
+        if ($file === null) {
+            return;
+        }
+        /** @var string $text */
+        $text = $file->get_as_text();
+        $file->close();
+
+        $parsed = JSON::parse_string($text);
+        if (typeof($parsed) === TYPE_DICTIONARY) {
+            /** @var GDDictionary<string, mixed> $parsed_dict */
+            $parsed_dict = $parsed;
+            if ($parsed_dict->has('settings') && typeof($parsed_dict['settings']) === TYPE_DICTIONARY) {
+                /** @var GDDictionary<string, mixed> $s_dict */
+                $s_dict = $parsed_dict['settings'];
+                foreach ($s_dict as $k => $v) {
+                    $this->data['settings'][$k] = $v;
+                }
+            }
+            foreach (['hex_sizes', 'hex_stages', 'hex_daily', 'sizes', 'stages', 'daily'] as $section_key) {
+                if ($parsed_dict->has($section_key) && typeof($parsed_dict[$section_key]) === TYPE_DICTIONARY) {
+                    $this->data[$section_key] = $parsed_dict[$section_key];
+                }
+            }
+        }
+    }
+
+    public function save_data(): void
+    {
+        /** @var ?FileAccess $file */
+        $file = FileAccess::open(self::SAVE_PATH, FileAccess::WRITE);
+        if ($file === null) {
+            return;
+        }
+        $file->store_string(JSON::stringify($this->data, "\t"));
+        $file->close();
+    }
+
+    public function get_setting(string $key, mixed $default_val): mixed
+    {
+        return $this->data['settings'][$key] ?? $default_val;
+    }
+
+    public function set_setting(string $key, mixed $val): void
+    {
+        $this->data['settings'][$key] = $val;
+        $this->save_data();
+    }
+
+    public function has_any_hex_clear(): bool
+    {
+        if (!$this->data['hex_stages']->is_empty()) {
+            return true;
+        }
+        if (!$this->data['hex_daily']->is_empty()) {
+            return true;
+        }
+        return $this->data['hex_sizes']->values()->any(
+            fn(GDDictionary $st): bool => (int) ($st['clears'] ?? 0) > 0
+        );
+    }
+
+    // --- HEX FREE PLAY STATS ---
+
+    /**
+     * @return GDDictionary<string, mixed>
+     */
+    public function get_hex_stats(int $radius): GDDictionary
+    {
+        $key = (string) $radius;
+        if (!$this->data['hex_sizes']->has($key)) {
+            $this->data['hex_sizes'][$key] = dict([
+                'best_time' => -1.0,
+                'clears' => 0,
+                'recent_times' => [],
+                'no_mistake_streak' => 0,
+                'best_streak' => 0,
+            ]);
+        }
+        return $this->data['hex_sizes'][$key];
+    }
+
+    /**
+     * @return GDDictionary<string, mixed>
+     */
+    public function record_hex_clear(int $radius, float $elapsed, int $mistakes): GDDictionary
+    {
+        $st = $this->get_hex_stats($radius);
+        $prev_best = (float) ($st['best_time'] ?? -1.0);
+        $is_new_best = ($prev_best < 0.0) || ($elapsed < $prev_best);
+        $diff = ($prev_best >= 0.0) ? ($elapsed - $prev_best) : 0.0;
+
+        if ($is_new_best) {
+            $st['best_time'] = $elapsed;
+        }
+
+        $st['clears'] = (int) ($st['clears'] ?? 0) + 1;
+
+        /** @var GDArray<float> $recent */
+        $recent = $st['recent_times'] ?? collect();
+        $recent->append($elapsed);
+        while ($recent->size() > 10) {
+            $recent->pop_front();
+        }
+        $st['recent_times'] = $recent;
+
+        if ($mistakes === 0) {
+            $st['no_mistake_streak'] = (int) ($st['no_mistake_streak'] ?? 0) + 1;
+            if ((int) $st['no_mistake_streak'] > (int) ($st['best_streak'] ?? 0)) {
+                $st['best_streak'] = $st['no_mistake_streak'];
+            }
+        } else {
+            $st['no_mistake_streak'] = 0;
+        }
+
+        $this->save_data();
+        return dict([
+            'is_new_best' => $is_new_best,
+            'prev_best' => $prev_best,
+            'diff' => $diff,
+            'avg_recent' => $this->get_hex_average_recent($radius),
+            'clears' => (int) $st['clears'],
+            'streak' => (int) $st['no_mistake_streak'],
+        ]);
+    }
+
+    public function get_hex_average_recent(int $radius): float
+    {
+        $st = $this->get_hex_stats($radius);
+        /** @var GDArray<float> $recent */
+        $recent = $st['recent_times'] ?? collect();
+        return $recent->avg();
+    }
+
+    // --- HEX STAGE MODE STATS (30 fixed-seed stages: R2x3, R3x9, R4x9, R5x9) ---
+
+    public static function get_stage_radius(int $stage_id): int
+    {
+        return match (true) {
+            $stage_id <= 3 => 2,
+            $stage_id <= 12 => 3,
+            $stage_id <= 21 => 4,
+            default => 5,
+        };
+    }
+
+    public static function get_stage_seed(int $stage_id): int
+    {
+        return 20261000 + $stage_id * 104729;
+    }
+
+    /**
+     * @return GDDictionary<string, mixed>
+     */
+    public function get_stage_record(int $stage_id): GDDictionary
+    {
+        return $this->data['hex_stages'][(string) $stage_id] ?? dict();
+    }
+
+    public function is_stage_cleared(int $stage_id): bool
+    {
+        return $this->data['hex_stages']->has((string) $stage_id);
+    }
+
+    public function get_stages_cleared_count(): int
+    {
+        return $this->data['hex_stages']->size();
+    }
+
+    public function get_stages_star_count(): int
+    {
+        return $this->data['hex_stages']->values()->count(
+            fn(GDDictionary $rec): bool => (bool) ($rec['no_mistake'] ?? false)
+        );
+    }
+
+    /**
+     * @return GDDictionary<string, mixed>
+     */
+    public function record_stage_clear(int $stage_id, float $elapsed, int $mistakes): GDDictionary
+    {
+        $key = (string) $stage_id;
+        $prev_best = -1.0;
+        $prev_no_mistake = false;
+        $clears = 0;
+
+        if ($this->data['hex_stages']->has($key)) {
+            /** @var GDDictionary<string, mixed> $old */
+            $old = $this->data['hex_stages'][$key];
+            $prev_best = (float) ($old['best_time'] ?? -1.0);
+            $prev_no_mistake = (bool) ($old['no_mistake'] ?? false);
+            $clears = (int) ($old['clears'] ?? 0);
+        }
+
+        $is_new_best = ($prev_best < 0.0) || ($elapsed < $prev_best);
+        $diff = ($prev_best >= 0.0) ? ($elapsed - $prev_best) : 0.0;
+
+        $this->data['hex_stages'][$key] = dict([
+            'best_time' => $is_new_best ? $elapsed : $prev_best,
+            'clears' => $clears + 1,
+            'no_mistake' => $prev_no_mistake || ($mistakes === 0),
+        ]);
+        $this->save_data();
+
+        return dict([
+            'is_new_best' => $is_new_best,
+            'prev_best' => $prev_best,
+            'diff' => $diff,
+            'cleared_count' => $this->get_stages_cleared_count(),
+            'star_count' => $this->get_stages_star_count(),
+        ]);
+    }
+
+    // --- HEX DAILY MODE STATS ---
+
+    public static function make_date_key(int $year, int $month, int $day): string
+    {
+        return sprintf('%04d-%02d-%02d', $year, $month, $day);
+    }
+
+    /**
+     * @return GDDictionary<string, int>
+     */
+    public static function parse_date_key(string $date_key): GDDictionary
+    {
+        $parts = str($date_key)->split('-');
+        if ($parts->size() === 3) {
+            return dict([
+                'year' => (int) $parts[0],
+                'month' => (int) $parts[1],
+                'day' => (int) $parts[2],
+            ]);
+        }
+        /** @var GDDictionary $d */
+        $d = Time::get_date_dict_from_system();
+        return dict([
+            'year' => (int) $d['year'],
+            'month' => (int) $d['month'],
+            'day' => (int) $d['day'],
+        ]);
+    }
+
+    public static function get_seed_for_date(int $year, int $month, int $day): int
+    {
+        return 30000000 + $year * 10000 + $month * 100 + $day;
+    }
+
+    public static function get_days_in_month(int $year, int $month): int
+    {
+        return match ($month) {
+            2 => (($year % 4 === 0 && $year % 100 !== 0) || ($year % 400 === 0)) ? 29 : 28,
+            4, 6, 9, 11 => 30,
+            default => 31,
+        };
+    }
+
+    public static function get_weekday(int $year, int $month, int $day): int
+    {
+        /** @var int $unix_t */
+        $unix_t = Time::get_unix_time_from_datetime_dict(dict([
+            'year' => $year,
+            'month' => $month,
+            'day' => $day,
+            'hour' => 12,
+            'minute' => 0,
+            'second' => 0,
+        ]));
+        /** @var GDDictionary $dt */
+        $dt = Time::get_datetime_dict_from_unix_time($unix_t);
+        return (int) ($dt['weekday'] ?? 0);
+    }
+
+    public static function get_today_key(): string
+    {
+        /** @var GDDictionary $d */
+        $d = Time::get_date_dict_from_system();
+        return self::make_date_key((int) $d['year'], (int) $d['month'], (int) $d['day']);
+    }
+
+    public static function get_today_display(): string
+    {
+        /** @var GDDictionary $d */
+        $d = Time::get_date_dict_from_system();
+        return sprintf('%d/%d', (int) $d['month'], (int) $d['day']);
+    }
+
+    public static function get_today_seed(): int
+    {
+        /** @var GDDictionary $d */
+        $d = Time::get_date_dict_from_system();
+        return self::get_seed_for_date((int) $d['year'], (int) $d['month'], (int) $d['day']);
+    }
+
+    /**
+     * @return GDDictionary<string, mixed>
+     */
+    public function get_daily_record(string $date_key): GDDictionary
+    {
+        return $this->data['hex_daily'][$date_key] ?? dict();
+    }
+
+    public function is_today_daily_cleared(): bool
+    {
+        return $this->data['hex_daily']->has(self::get_today_key());
+    }
+
+    public function get_daily_total_clears(): int
+    {
+        return $this->data['hex_daily']->size();
+    }
+
+    public function get_month_clear_count(int $year, int $month): int
+    {
+        $prefix = sprintf('%04d-%02d-', $year, $month);
+        return $this->data['hex_daily']->keys()->count(
+            fn(mixed $k): bool => str($k)->begins_with($prefix)
+        );
+    }
+
+    public function get_daily_streak(): int
+    {
+        /** @var GDDictionary $today_dict */
+        $today_dict = Time::get_date_dict_from_system();
+        /** @var int $base_unix */
+        $base_unix = Time::get_unix_time_from_datetime_dict(dict([
+            'year' => (int) $today_dict['year'],
+            'month' => (int) $today_dict['month'],
+            'day' => (int) $today_dict['day'],
+            'hour' => 12,
+            'minute' => 0,
+            'second' => 0,
+        ]));
+        $start_offset = $this->is_today_daily_cleared() ? 0 : 1;
+        $streak = 0;
+        for ($day_back = $start_offset; $day_back < 3650; $day_back++) {
+            /** @var GDDictionary $dt */
+            $dt = Time::get_datetime_dict_from_unix_time($base_unix - $day_back * 86400);
+            $k = self::make_date_key((int) $dt['year'], (int) $dt['month'], (int) $dt['day']);
+            if ($this->data['hex_daily']->has($k)) {
+                $streak += 1;
+            } else {
+                break;
+            }
+        }
+        return $streak;
+    }
+
+    /**
+     * @return GDDictionary<string, mixed>
+     */
+    public function record_daily_clear(string $date_key, float $elapsed, int $mistakes): GDDictionary
+    {
+        $prev_best = -1.0;
+        $prev_no_mistake = false;
+        $was_first_clear = !$this->data['hex_daily']->has($date_key);
+
+        if (!$was_first_clear) {
+            /** @var GDDictionary<string, mixed> $old */
+            $old = $this->data['hex_daily'][$date_key];
+            $prev_best = (float) ($old['time'] ?? -1.0);
+            $prev_no_mistake = (bool) ($old['no_mistake'] ?? ((int) ($old['mistakes'] ?? 1) === 0));
+        }
+
+        $is_new_best = ($prev_best < 0.0) || ($elapsed < $prev_best);
+        $diff = ($prev_best >= 0.0) ? ($elapsed - $prev_best) : 0.0;
+
+        $best_no_mistake = $prev_no_mistake || ($mistakes === 0);
+        if ($is_new_best || ($best_no_mistake && !$prev_no_mistake)) {
+            $this->data['hex_daily'][$date_key] = dict([
+                'time' => $is_new_best ? $elapsed : $prev_best,
+                'mistakes' => $best_no_mistake ? 0 : $mistakes,
+                'no_mistake' => $best_no_mistake,
+            ]);
+            $this->save_data();
+        }
+
+        return dict([
+            'was_first_clear' => $was_first_clear,
+            'is_new_best' => $is_new_best,
+            'prev_best' => $prev_best,
+            'diff' => $diff,
+            'elapsed' => $elapsed,
+            'mistakes' => $mistakes,
+            'date_key' => $date_key,
+            'total_daily' => $this->get_daily_total_clears(),
+            'daily_streak' => $this->get_daily_streak(),
+        ]);
+    }
+
+    public static function format_time(float $sec): string
+    {
+        if ($sec < 0.0) {
+            return '--:--.-';
+        }
+        $mins = intdiv((int) $sec, 60);
+        $rem = $sec - (float) ($mins * 60);
+        return sprintf('%02d:%04.1f', $mins, $rem);
+    }
+}

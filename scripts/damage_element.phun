@@ -1,0 +1,10 @@
+<?php
+
+enum DamageElement: int
+{
+    case Physical = 0;
+    case Fire = 1;
+    case Ice = 2;
+    case Lightning = 3;
+    case Poison = 4;
+}

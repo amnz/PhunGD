@@ -1,0 +1,13 @@
+[package]
+name = "phungd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI transpiler for PhunGD (.phun -> .gd)"
+
+[[bin]]
+name = "phungd"
+path = "src/main.rs"
+
+[dependencies]
+phungd-core = { path = "../phungd-core" }

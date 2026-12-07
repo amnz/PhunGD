@@ -1,0 +1,98 @@
+<?php
+
+class DamageCalculator extends RefCounted
+{
+    public const float MAX_DAMAGE = 9999.0;
+
+    #[Export]
+    public DamageElement $default_element = DamageElement::Physical;
+
+    public function get_element_label(DamageElement $elem): string
+    {
+        return match ($elem) {
+            DamageElement::Physical => '物理',
+            DamageElement::Fire => '炎',
+            DamageElement::Ice => '氷',
+            DamageElement::Lightning => '雷',
+            DamageElement::Poison => '毒',
+        };
+    }
+
+    public function get_crit_multiplier(DamageElement $elem): float
+    {
+        return match ($elem) {
+            DamageElement::Lightning, DamageElement::Ice => 1.75,
+            DamageElement::Poison => 1.0,
+            default => 1.5,
+        };
+    }
+
+    public function get_bonus_flat(DamageElement $elem): float
+    {
+        return match ($elem) {
+            DamageElement::Fire => 15.0,
+            DamageElement::Lightning => 10.0,
+            DamageElement::Poison => 5.0,
+            default => 0.0,
+        };
+    }
+
+    public function apply_element_mod(
+        float $dmg,
+        DamageElement $elem,
+        DamageElement $weakness,
+        DamageElement $resist,
+    ): float {
+        return match (true) {
+            $elem === $weakness => $dmg * 1.5,
+            $elem === $resist => $dmg * 0.5,
+            default => $dmg,
+        };
+    }
+
+    public static function clamp_damage(float $dmg, float $min_val, float $max_val): float
+    {
+        return match (true) {
+            $dmg < $min_val => $min_val,
+            $dmg > $max_val => $max_val,
+            default => $dmg,
+        };
+    }
+
+    public function calculate_hit(
+        float $base_damage,
+        DamageElement $elem,
+        DamageElement $weakness,
+        DamageElement $resist,
+        float $defense,
+        bool $is_crit,
+    ): float {
+        $crit_rate = $is_crit ? $this->get_crit_multiplier($elem) : 1.0;
+        $mul = fn(float $v, float $rate): float => $v * $rate;
+        $apply_crit = $mul(?, $crit_rate);
+        $apply_defense = fn(float $v, float $def): float => ($v - $def * 0.5) > 0.0 ? ($v - $def * 0.5) : 0.0;
+
+        return $base_damage
+            |> $this->apply_element_mod(?, $elem, $weakness, $resist)
+            |> $apply_crit(?)
+            |> $apply_defense(?, $defense)
+            |> self::clamp_damage(?, 1.0, self::MAX_DAMAGE);
+    }
+
+    /**
+     * @param GDArray<float> $raw_damages
+     * @return GDArray<float>
+     */
+    public function batch_apply_buff(GDArray $raw_damages, DamageElement $elem, float $buff_rate): GDArray
+    {
+        $scale = fn(float $dmg, float $rate, float $flat): float => $dmg * $rate + $flat;
+        $buffed_calc = $scale(?, $buff_rate, $this->get_bonus_flat($elem));
+        return $raw_damages->map($buffed_calc);
+    }
+
+    public function make_combo_scorer(float $base_bonus): callable
+    {
+        $combo = fn(float $dmg, int $hits, float $bonus): float => $dmg * (1.0 + (float) $hits * 0.1) + $bonus;
+        return $combo(?, ?, $base_bonus);
+    }
+}

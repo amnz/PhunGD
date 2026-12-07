@@ -1,0 +1,14 @@
+{
+  "files.associations": {
+    "*.phun": "php"
+  },
+  "intelephense.files.associations": [
+    "*.php",
+    "*.phtml",
+    "*.phun"
+  ],
+  "intelephense.environment.phpVersion": "8.6.0",
+  "intelephense.environment.includePaths": [
+    "stubs"
+  ]
+}
