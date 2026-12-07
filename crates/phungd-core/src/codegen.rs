@@ -8,6 +8,7 @@ pub struct Codegen {
     out: String,
     indent: usize,
     symbols: SymbolTable,
+    current_class: Option<String>,
     scopes: Vec<HashMap<String, Option<TypeExpr>>>,
     const_types: HashMap<String, TypeExpr>,
     prop_types: HashMap<String, TypeExpr>,
@@ -25,6 +26,7 @@ impl Codegen {
             out: String::new(),
             indent: 0,
             symbols: symbols.clone(),
+            current_class: None,
             scopes: Vec::new(),
             const_types: HashMap::new(),
             prop_types: HashMap::new(),
@@ -37,11 +39,13 @@ impl Codegen {
         self.symbols.register_file(file);
         match &file.item {
             FileItem::Class(class) => {
+                self.current_class = Some(class.name.clone());
                 self.validate_implements(class)?;
                 self.collect_class_signatures(class);
                 self.emit_class(class)?;
             }
             FileItem::Enum(enum_decl) => {
+                self.current_class = Some(enum_decl.name.clone());
                 self.emit_enum(enum_decl)?;
             }
             FileItem::Interface(_) => {
@@ -188,16 +192,38 @@ impl Codegen {
                             self.method_return_types.insert(m.name.clone(), t);
                         }
                     }
+                    if m.name == "__construct" {
+                        for p in &m.params {
+                            if p.visibility.is_some() {
+                                let ty = resolve_member_type(
+                                    p.ty.as_ref(),
+                                    m.doc.as_ref().and_then(|d| d.find_param(&p.name)),
+                                );
+                                if let Some(t) = ty {
+                                    self.prop_types.insert(p.name.clone(), t);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     fn emit_class(&mut self, class: &ClassDecl) -> Result<(), TranspileError> {
-        // #[Tool] must appear at the very top in GDScript
+        // Class-level annotations (@tool, @icon) must appear before class_name
         for attr in &class.attributes {
-            if attr.name == "Tool" {
-                self.out.push_str("@tool\n");
+            match attr.name.as_str() {
+                "Tool" => {
+                    self.out.push_str("@tool\n");
+                }
+                "Icon" => {
+                    if let Some(arg) = attr.args.first() {
+                        let path = self.render_expr(arg, None)?;
+                        self.out.push_str(&format!("@icon({path})\n"));
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -207,16 +233,45 @@ impl Codegen {
             self.out.push_str(&format!("extends {gd_parent}\n"));
         }
 
+        // Collect constructor-promoted properties to emit as class properties
+        let mut promoted_props: Vec<PropertyDecl> = Vec::new();
+        for member in &class.members {
+            if let ClassMember::Method(m) = member {
+                if m.name == "__construct" {
+                    for p in &m.params {
+                        if let Some(vis) = p.visibility {
+                            let ty = resolve_member_type(
+                                p.ty.as_ref(),
+                                m.doc.as_ref().and_then(|d| d.find_param(&p.name)),
+                            );
+                            promoted_props.push(PropertyDecl {
+                                attributes: p.attributes.clone(),
+                                doc: None,
+                                visibility: vis,
+                                set_visibility: p.set_visibility,
+                                is_static: false,
+                                is_readonly: p.is_readonly,
+                                ty,
+                                name: p.name.clone(),
+                                default: p.default.clone(),
+                                hooks: Vec::new(),
+                                span: p.span,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         let mut prev_was_method = false;
         let mut prev_was_const = false;
         let mut prev_was_prop = false;
+        let mut emitted_promoted = false;
 
         for (idx, member) in class.members.iter().enumerate() {
             match member {
                 ClassMember::Const(c) => {
-                    if idx == 0 {
-                        self.out.push('\n');
-                    } else if !prev_was_const {
+                    if idx == 0 || !prev_was_const {
                         self.out.push('\n');
                     }
                     self.emit_const(c)?;
@@ -234,6 +289,15 @@ impl Codegen {
                     prev_was_method = false;
                 }
                 ClassMember::Method(m) => {
+                    if !emitted_promoted && !promoted_props.is_empty() {
+                        if !prev_was_prop {
+                            self.out.push('\n');
+                        }
+                        for pp in &promoted_props {
+                            self.emit_property(pp)?;
+                        }
+                        emitted_promoted = true;
+                    }
                     if is_signal_method(m) {
                         if idx == 0 || prev_was_method {
                             self.out.push('\n');
@@ -250,6 +314,15 @@ impl Codegen {
                         prev_was_method = true;
                     }
                 }
+            }
+        }
+
+        if !emitted_promoted && !promoted_props.is_empty() {
+            if !prev_was_prop {
+                self.out.push('\n');
+            }
+            for pp in &promoted_props {
+                self.emit_property(pp)?;
             }
         }
 
@@ -295,6 +368,7 @@ impl Codegen {
     }
 
     fn emit_property(&mut self, p: &PropertyDecl) -> Result<(), TranspileError> {
+        check_gd_reserved(&p.name, p.span)?;
         let mut onready_expr: Option<String> = None;
 
         for attr in &p.attributes {
@@ -303,13 +377,34 @@ impl Codegen {
                     self.out.push_str("@export\n");
                 }
                 "ExportRange" => {
-                    let args: Result<Vec<String>, _> = attr
-                        .args
-                        .iter()
-                        .map(|a| self.render_expr(a, None))
-                        .collect();
-                    self.out
-                        .push_str(&format!("@export_range({})\n", args?.join(", ")));
+                    self.emit_annotation_with_args("@export_range", &attr.args)?;
+                }
+                "ExportGroup" => {
+                    self.emit_annotation_with_args("@export_group", &attr.args)?;
+                }
+                "ExportSubgroup" => {
+                    self.emit_annotation_with_args("@export_subgroup", &attr.args)?;
+                }
+                "ExportCategory" => {
+                    self.emit_annotation_with_args("@export_category", &attr.args)?;
+                }
+                "ExportFlags" => {
+                    self.emit_annotation_with_args("@export_flags", &attr.args)?;
+                }
+                "ExportFile" => {
+                    self.emit_annotation_with_args("@export_file", &attr.args)?;
+                }
+                "ExportDir" => {
+                    self.out.push_str("@export_dir\n");
+                }
+                "ExportMultiline" => {
+                    self.out.push_str("@export_multiline\n");
+                }
+                "ExportColorNoAlpha" => {
+                    self.out.push_str("@export_color_no_alpha\n");
+                }
+                "ExportNodePath" => {
+                    self.emit_annotation_with_args("@export_node_path", &attr.args)?;
                 }
                 "OnReady" => {
                     self.out.push_str("@onready ");
@@ -423,16 +518,38 @@ impl Codegen {
         Ok(())
     }
 
-    fn emit_method(&mut self, m: &MethodDecl) -> Result<(), TranspileError> {
-        let gd_name = if m.name == "__construct" {
-            "_init"
+    fn emit_annotation_with_args(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<(), TranspileError> {
+        if args.is_empty() {
+            self.out.push_str(&format!("{name}\n"));
         } else {
-            m.name.as_str()
-        };
+            let rendered: Result<Vec<String>, _> =
+                args.iter().map(|a| self.render_expr(a, None)).collect();
+            self.out
+                .push_str(&format!("{name}({})\n", rendered?.join(", ")));
+        }
+        Ok(())
+    }
+
+    fn emit_method(&mut self, m: &MethodDecl) -> Result<(), TranspileError> {
+        // Method-level annotations (e.g. #[Rpc(...)])
+        for attr in &m.attributes {
+            if attr.name == "Rpc" {
+                self.emit_annotation_with_args("@rpc", &attr.args)?;
+            }
+        }
+
+        let is_ctor = m.name == "__construct";
+        let gd_name = if is_ctor { "_init" } else { m.name.as_str() };
 
         let mut param_strs = Vec::new();
+        let mut promoted_assigns: Vec<String> = Vec::new();
         self.push_scope();
         for p in &m.params {
+            check_gd_reserved(&p.name, p.span)?;
             let ty = resolve_member_type(
                 p.ty.as_ref(),
                 m.doc.as_ref().and_then(|d| d.find_param(&p.name)),
@@ -449,6 +566,9 @@ impl Codegen {
                 String::new()
             };
             param_strs.push(format!("{}{ann}{def}", p.name));
+            if is_ctor && p.visibility.is_some() {
+                promoted_assigns.push(p.name.clone());
+            }
         }
 
         let resolved_ret = resolve_member_type(
@@ -469,7 +589,17 @@ impl Codegen {
 
         self.current_return_type = resolved_ret;
         self.indent += 1;
-        self.emit_stmts(&m.body)?;
+        if !promoted_assigns.is_empty() {
+            for pname in &promoted_assigns {
+                self.write_indent();
+                self.out.push_str(&format!("self.{pname} = {pname}\n"));
+            }
+            if !m.body.is_empty() {
+                self.emit_stmts(&m.body)?;
+            }
+        } else {
+            self.emit_stmts(&m.body)?;
+        }
         self.indent -= 1;
         self.current_return_type = None;
         self.pop_scope();
@@ -525,7 +655,7 @@ impl Codegen {
                     if method == "each" && args.len() == 1 {
                         let t = self.render_expr(target, None)?;
                         let f = self.render_expr(&args[0], None)?;
-                        let f_call = if matches!(args[0], Expr::ArrowFn { .. }) {
+                        let f_call = if matches!(args[0], Expr::ArrowFn { .. } | Expr::Closure { .. }) {
                             format!("({f}).call(__item)")
                         } else {
                             format!("{f}.call(__item)")
@@ -539,7 +669,7 @@ impl Codegen {
                         return Ok(());
                     }
                 }
-                if let Expr::PostfixInc { target, is_dec, .. } = expr {
+                if let Expr::PostfixInc { target, is_dec, .. } | Expr::PrefixInc { target, is_dec, .. } = expr {
                     let t = self.render_expr(target, None)?;
                     let op = if *is_dec { "-=" } else { "+=" };
                     self.write_indent();
@@ -611,8 +741,12 @@ impl Codegen {
                 key,
                 value,
                 body,
-                ..
+                span,
             } => {
+                check_gd_reserved(value, *span)?;
+                if let Some(k) = key {
+                    check_gd_reserved(k, *span)?;
+                }
                 let iter_str = self.render_expr(iter, None)?;
                 self.push_scope();
                 if let Some(k) = key {
@@ -672,9 +806,31 @@ impl Codegen {
         op: AssignOp,
         value: &Expr,
     ) -> Result<(), TranspileError> {
+        // `$arr[] = $val;` -> `arr.append(val)`
         if op == AssignOp::Assign {
-            if let Expr::Var(var_name, _) = target {
+            if let Expr::ArrayPush { target: arr_expr, .. } = target {
+                let arr_s = self.render_expr(arr_expr, None)?;
+                let val_s = self.render_expr(value, None)?;
+                self.write_indent();
+                self.out.push_str(&format!("{arr_s}.append({val_s})\n"));
+                return Ok(());
+            }
+        }
+
+        // Visibility check on writing to another class's property (private / protected / private(set) / readonly)
+        if let Expr::PropAccess {
+            target: obj,
+            prop,
+            span,
+        } = target
+        {
+            self.check_prop_access_visibility(obj, prop, true, *span)?;
+        }
+
+        if op == AssignOp::Assign {
+            if let Expr::Var(var_name, var_span) = target {
                 if !self.is_var_declared(var_name) {
+                    check_gd_reserved(var_name, *var_span)?;
                     let doc_ty = doc.and_then(|d| d.find_var(var_name)).cloned();
                     // Explicit `@var mixed` opts into Variant; otherwise prefer `@var`, falling back to static inference.
                     let effective_ty = match doc_ty {
@@ -820,6 +976,7 @@ impl Codegen {
         if let Some((var_name, start_expr, end_expr, inclusive)) =
             match_range_for(init, cond, update)
         {
+            check_gd_reserved(var_name, start_expr.span())?;
             let start_s = self.render_expr(start_expr, None)?;
             let end_s = self.render_expr(end_expr, None)?;
             let range_end = if inclusive {
@@ -882,6 +1039,23 @@ impl Codegen {
         match expr {
             Expr::Int(v, _) | Expr::Float(v, _) => Ok(v.clone()),
             Expr::Str(s, _) => Ok(escape_gd_string(s)),
+            Expr::InterpStr { parts, .. } => {
+                let mut fmt = String::new();
+                let mut args = Vec::new();
+                for part in parts {
+                    match part {
+                        InterpPart::Lit(s) => {
+                            // Escape literal `%` for GDScript's `%` formatting operator
+                            fmt.push_str(&s.replace('%', "%%"));
+                        }
+                        InterpPart::Expr(e) => {
+                            fmt.push_str("%s");
+                            args.push(self.render_expr(e, None)?);
+                        }
+                    }
+                }
+                Ok(format!("{} % [{}]", escape_gd_string(&fmt), args.join(", ")))
+            }
             Expr::Bool(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
             Expr::Null(_) => Ok("null".to_string()),
             Expr::Var(name, _) => Ok(name.clone()),
@@ -994,7 +1168,8 @@ impl Codegen {
                 let i = self.render_expr(index, None)?;
                 Ok(format!("{t}[{i}]"))
             }
-            Expr::PropAccess { target, prop, .. } => {
+            Expr::PropAccess { target, prop, span } => {
+                self.check_prop_access_visibility(target, prop, false, *span)?;
                 let t = self.render_expr(target, None)?;
                 Ok(format!("{t}.{prop}"))
             }
@@ -1002,12 +1177,22 @@ impl Codegen {
                 target,
                 method,
                 args,
-                ..
-            } => self.render_method_call(target, method, args),
-            Expr::StaticAccess { class, member, .. } => match class.as_ref() {
+                span,
+            } => {
+                self.check_prop_access_visibility(target, method, false, *span)?;
+                self.render_method_call(target, method, args)
+            }
+            Expr::StaticAccess {
+                class,
+                member,
+                span,
+            } => match class.as_ref() {
                 Expr::SelfRef(_) => Ok(member.clone()),
                 Expr::ParentRef(_) => Ok(format!("super.{member}")),
                 other => {
+                    if let Expr::Ident(cls_name, _) = other {
+                        self.check_class_member_visibility(cls_name, member, false, *span)?;
+                    }
                     let c = self.render_expr(other, None)?;
                     Ok(format!("{c}.{member}"))
                 }
@@ -1016,8 +1201,11 @@ impl Codegen {
                 class,
                 method,
                 args,
-                ..
+                span,
             } => {
+                if let Expr::Ident(cls_name, _) = class.as_ref() {
+                    self.check_class_member_visibility(cls_name, method, false, *span)?;
+                }
                 if has_placeholder(args) {
                     let target_prefix = match class.as_ref() {
                         Expr::SelfRef(_) => method.clone(),
@@ -1046,6 +1234,7 @@ impl Codegen {
             } => {
                 let mut ps = Vec::new();
                 for p in params {
+                    check_gd_reserved(&p.name, p.span)?;
                     let ann = p
                         .ty
                         .as_ref()
@@ -1062,6 +1251,49 @@ impl Codegen {
                 let b = self.render_expr(body, return_type.as_ref())?;
                 Ok(format!("func({}){ret_ann}: return {b}", ps.join(", ")))
             }
+            Expr::Closure {
+                params,
+                return_type,
+                body,
+                ..
+            } => {
+                let mut ps = Vec::new();
+                let mut sub = Codegen::with_symbols(&self.symbols);
+                sub.current_class = self.current_class.clone();
+                sub.const_types = self.const_types.clone();
+                sub.prop_types = self.prop_types.clone();
+                sub.method_return_types = self.method_return_types.clone();
+                sub.scopes = self.scopes.clone();
+                sub.push_scope();
+
+                for p in params {
+                    check_gd_reserved(&p.name, p.span)?;
+                    sub.declare_var(&p.name, p.ty.clone());
+                    let ann = p
+                        .ty
+                        .as_ref()
+                        .and_then(|t| render_gd_type(t, &self.symbols))
+                        .map(|t| format!(": {t}"))
+                        .unwrap_or_default();
+                    let def = if let Some(d) = &p.default {
+                        format!(" = {}", self.render_expr(d, p.ty.as_ref())?)
+                    } else {
+                        String::new()
+                    };
+                    ps.push(format!("{}{ann}{def}", p.name));
+                }
+
+                let ret_ann = return_type
+                    .as_ref()
+                    .and_then(|t| render_gd_type(t, &self.symbols))
+                    .map(|t| format!(" -> {t}"))
+                    .unwrap_or_default();
+                sub.current_return_type = return_type.clone();
+                sub.indent = base_indent + 1;
+                sub.emit_stmts(body)?;
+                let body_str = sub.out.trim_end_matches('\n');
+                Ok(format!("func({}){ret_ann}:\n{body_str}", ps.join(", ")))
+            }
             Expr::Match { subject, arms, .. } => self.render_match_expr(subject, arms, expected_type),
             Expr::New { class, args, .. } => {
                 if class == "GDDictionary" && args.is_empty() {
@@ -1074,11 +1306,15 @@ impl Codegen {
                 let rendered_args = self.render_args(args)?;
                 Ok(format!("{gd_class}.new({rendered_args})"))
             }
-            Expr::PostfixInc { target, is_dec, .. } => {
+            Expr::PostfixInc { target, is_dec, .. } | Expr::PrefixInc { target, is_dec, .. } => {
                 let t = self.render_expr(target, None)?;
                 let op = if *is_dec { "-=" } else { "+=" };
                 Ok(format!("{t} {op} 1"))
             }
+            Expr::ArrayPush { span, .. } => Err(TranspileError::codegen(
+                "`$arr[]` can only be used as the target of an assignment (`$arr[] = $val;`)",
+                Some(*span),
+            )),
             Expr::AssignExpr {
                 target, op, value, ..
             } => {
@@ -1252,6 +1488,7 @@ impl Codegen {
                                 | Expr::Unary { .. }
                                 | Expr::Ternary { .. }
                                 | Expr::Coalesce { .. }
+                                | Expr::InterpStr { .. }
                         ) {
                             return Ok(format!("({inner})"));
                         }
@@ -1556,7 +1793,7 @@ impl Codegen {
         match expr {
             Expr::Int(_, _) => Some(TypeExpr::Named("int".to_string())),
             Expr::Float(_, _) => Some(TypeExpr::Named("float".to_string())),
-            Expr::Str(_, _) => Some(TypeExpr::Named("string".to_string())),
+            Expr::Str(_, _) | Expr::InterpStr { .. } => Some(TypeExpr::Named("string".to_string())),
             Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
             Expr::Null(_) => None,
             Expr::Var(name, _) => self.lookup_var_type(name).cloned(),
@@ -1706,6 +1943,8 @@ impl Codegen {
             Expr::PropAccess { target, prop, .. } => {
                 if matches!(target.as_ref(), Expr::This(_)) {
                     self.prop_types.get(prop).cloned()
+                } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
+                    self.symbols.class_props.get(&(target_cls, prop.clone())).cloned()
                 } else {
                     None
                 }
@@ -1717,7 +1956,7 @@ impl Codegen {
                 }
                 _ => None,
             },
-            Expr::ArrowFn { .. } | Expr::FirstClassCallable { .. } => {
+            Expr::ArrowFn { .. } | Expr::Closure { .. } | Expr::FirstClassCallable { .. } => {
                 Some(TypeExpr::Named("Callable".to_string()))
             }
             Expr::Pipe { right, .. } => match right.as_ref() {
@@ -1792,6 +2031,81 @@ impl Codegen {
             }
         }
         None
+    }
+
+    // =========================================================================
+    // Visibility Static Checking
+    // =========================================================================
+
+    fn check_prop_access_visibility(
+        &self,
+        target: &Expr,
+        member: &str,
+        is_write: bool,
+        span: crate::error::Span,
+    ) -> Result<(), TranspileError> {
+        if matches!(target, Expr::This(_)) {
+            return Ok(());
+        }
+        let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) else {
+            return Ok(());
+        };
+        self.check_class_member_visibility(&target_cls, member, is_write, span)
+    }
+
+    fn check_class_member_visibility(
+        &self,
+        target_cls: &str,
+        member: &str,
+        is_write: bool,
+        span: crate::error::Span,
+    ) -> Result<(), TranspileError> {
+        let same_class = self.current_class.as_deref() == Some(target_cls);
+        if same_class {
+            return Ok(());
+        }
+        let Some(info) = self.symbols.lookup_member_access(target_cls, member) else {
+            return Ok(());
+        };
+        let is_sub = self
+            .current_class
+            .as_deref()
+            .is_some_and(|cur| self.symbols.is_subclass_of(cur, target_cls));
+
+        if is_write {
+            if info.is_readonly {
+                return Err(TranspileError::codegen(
+                    format!("Cannot modify readonly property `{target_cls}::${member}`"),
+                    Some(span),
+                ));
+            }
+            let write_vis = info.set_visibility.unwrap_or(info.visibility);
+            match write_vis {
+                Visibility::Public => Ok(()),
+                Visibility::Protected if is_sub => Ok(()),
+                Visibility::Protected => Err(TranspileError::codegen(
+                    format!("Cannot modify protected property `{target_cls}::${member}`"),
+                    Some(span),
+                )),
+                Visibility::Private => Err(TranspileError::codegen(
+                    format!("Cannot modify private(set)/private property `{target_cls}::${member}`"),
+                    Some(span),
+                )),
+            }
+        } else {
+            match info.visibility {
+                Visibility::Public => Ok(()),
+                Visibility::Protected if is_sub => Ok(()),
+                Visibility::Protected => Err(TranspileError::codegen(
+                    format!("Cannot access protected member `{target_cls}::{member}`"),
+                    Some(span),
+                )),
+                Visibility::Private => Err(TranspileError::codegen(
+                    format!("Cannot access private member `{target_cls}::{member}`"),
+                    Some(span),
+                )),
+            }
+        }
     }
 
     // =========================================================================
@@ -2027,6 +2341,7 @@ fn is_callable_expr(expr: &Expr) -> bool {
         expr,
         Expr::Var(_, _)
             | Expr::ArrowFn { .. }
+            | Expr::Closure { .. }
             | Expr::PropAccess { .. }
             | Expr::Index { .. }
             | Expr::Call { .. }
@@ -2038,7 +2353,68 @@ fn is_callable_expr(expr: &Expr) -> bool {
 }
 
 fn needs_parens_for_call(expr: &Expr) -> bool {
-    matches!(expr, Expr::ArrowFn { .. } | Expr::Pipe { .. })
+    matches!(
+        expr,
+        Expr::ArrowFn { .. } | Expr::Closure { .. } | Expr::Pipe { .. }
+    )
+}
+
+fn check_gd_reserved(name: &str, span: crate::error::Span) -> Result<(), TranspileError> {
+    if is_gd_reserved_keyword(name) {
+        return Err(TranspileError::codegen(
+            format!(
+                "Identifier `${name}` conflicts with GDScript reserved keyword `{name}`; please rename it"
+            ),
+            Some(span),
+        ));
+    }
+    Ok(())
+}
+
+fn is_gd_reserved_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "match"
+            | "in"
+            | "pass"
+            | "is"
+            | "as"
+            | "not"
+            | "and"
+            | "or"
+            | "func"
+            | "var"
+            | "const"
+            | "signal"
+            | "enum"
+            | "class"
+            | "class_name"
+            | "extends"
+            | "self"
+            | "super"
+            | "preload"
+            | "await"
+            | "yield"
+            | "static"
+            | "if"
+            | "elif"
+            | "else"
+            | "for"
+            | "while"
+            | "break"
+            | "continue"
+            | "return"
+            | "true"
+            | "false"
+            | "null"
+            | "PI"
+            | "TAU"
+            | "INF"
+            | "NAN"
+            | "assert"
+            | "breakpoint"
+            | "void"
+    )
 }
 
 fn is_gd_simple_type(ty: &TypeExpr) -> bool {
@@ -2154,6 +2530,11 @@ fn match_range_for<'a>(
 
     let step_matches = match update? {
         Expr::PostfixInc {
+            target,
+            is_dec: false,
+            ..
+        }
+        | Expr::PrefixInc {
             target,
             is_dec: false,
             ..

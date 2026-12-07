@@ -261,6 +261,210 @@ class BrokenDummy extends RefCounted implements Damageable
 }
 
 #[test]
+fn transpiles_string_interpolation() {
+    let src = r#"<?php
+class InterpDemo extends RefCounted
+{
+    public int $hp = 80;
+    public int $max_hp = 100;
+
+    public function status(string $name, GDArray $tags): string
+    {
+        $simple = "Name: $name";
+        $complex = "HP: {$this->hp}/{$this->max_hp} (100% ready!)";
+        $indexed = "Tag0: {$tags[0]}";
+        $escaped = "Price: \$50";
+        $single = 'Literal $name';
+        $chained = str("hi $name")->to_upper();
+        return "$simple | $complex | $indexed | $escaped | $single | $chained";
+    }
+}
+"#;
+    let gd = transpile(src).expect("should transpile interpolated strings");
+    assert!(gd.contains("var simple: String = \"Name: %s\" % [name]"));
+    assert!(gd.contains("var complex: String = \"HP: %s/%s (100%% ready!)\" % [self.hp, self.max_hp]"));
+    assert!(gd.contains("var indexed: String = \"Tag0: %s\" % [tags[0]]"));
+    assert!(gd.contains("var escaped: String = \"Price: $50\""));
+    assert!(gd.contains("var single: String = \"Literal $name\""));
+    assert!(gd.contains("var chained: String = (\"hi %s\" % [name]).to_upper()"));
+}
+
+#[test]
+fn transpiles_multiline_closure_and_sugar_syntax() {
+    let src = r#"<?php
+#[Icon('res://icon.svg')]
+class Unit extends Node
+{
+    #[ExportGroup('Stats')]
+    #[ExportFlags('Fire', 'Ice')]
+    public int $flags = 0;
+
+    #[ExportSubgroup('Assets')]
+    #[ExportFile('*.tscn')]
+    public string $scene_path = '';
+
+    #[ExportDir]
+    public string $save_dir = '';
+
+    #[ExportMultiline]
+    public string $bio = '';
+
+    #[ExportColorNoAlpha]
+    public Color $tint;
+
+    #[ExportNodePath('Node2D')]
+    public NodePath $target_path;
+
+    public function __construct(
+        #[Export]
+        public private(set) int $hp = 100,
+        private string $label = 'Unit',
+    ) {
+    }
+
+    #[Rpc('any_peer', 'call_local')]
+    public function sync_hp(int $new_hp): void
+    {
+        $this->hp = $new_hp;
+    }
+
+    public function run(int $bonus): GDArray
+    {
+        $out = collect();
+        $calc = function (int $x) use ($bonus): int {
+            $tmp = $x + $bonus;
+            return $tmp * 2;
+        };
+        for ($i = 0; $i < 3; ++$i) {
+            $out[] = $calc($i);
+        }
+        ++$this->hp;
+        return $out;
+    }
+}
+"#;
+    let gd = transpile(src).expect("should transpile multiline closure and sugar");
+    assert!(gd.starts_with("@icon(\"res://icon.svg\")\nclass_name Unit\nextends Node\n"));
+    assert!(gd.contains("@export_group(\"Stats\")\n@export_flags(\"Fire\", \"Ice\")\nvar flags: int = 0"));
+    assert!(gd.contains("@export_subgroup(\"Assets\")\n@export_file(\"*.tscn\")\nvar scene_path: String = \"\""));
+    assert!(gd.contains("@export_dir\nvar save_dir: String = \"\""));
+    assert!(gd.contains("@export_multiline\nvar bio: String = \"\""));
+    assert!(gd.contains("@export_color_no_alpha\nvar tint: Color"));
+    assert!(gd.contains("@export_node_path(\"Node2D\")\nvar target_path: NodePath"));
+    // Constructor property promotion
+    assert!(gd.contains("@export\nvar hp: int = 100"));
+    assert!(gd.contains("var label: String = \"Unit\""));
+    assert!(gd.contains("func _init(hp: int = 100, label: String = \"Unit\"):\n\tself.hp = hp\n\tself.label = label\n"));
+    assert!(gd.contains("@rpc(\"any_peer\", \"call_local\")\nfunc sync_hp(new_hp: int) -> void:"));
+    // Multiline closure, prefix ++, $out[] = ...
+    assert!(gd.contains("var calc: Callable = func(x: int) -> int:\n\t\tvar tmp: int = x + bonus\n\t\treturn tmp * 2"));
+    assert!(gd.contains("for i in range(0, 3):\n\t\tout.append(calc.call(i))"));
+    assert!(gd.contains("self.hp += 1"));
+
+    // Reference capture in `use (&$x)` is forbidden
+    let bad_use = "<?php class A { public function f(int $x): void { $c = function () use (&$x): void {}; } }";
+    assert!(transpile(bad_use).is_err());
+}
+
+#[test]
+fn rejects_gdscript_reserved_variable_names() {
+    let reserved_local = "<?php class A { public function f(): void { $match = 1; } }";
+    let err = transpile(reserved_local).unwrap_err();
+    assert!(err.message.contains("match"));
+
+    let reserved_param = "<?php class A { public function f(int $pass): void {} }";
+    assert!(transpile(reserved_param).is_err());
+
+    let reserved_prop = "<?php class A { public int $signal = 0; }";
+    assert!(transpile(reserved_prop).is_err());
+}
+
+#[test]
+fn enforces_cross_class_visibility_checks() {
+    let base_src = r#"<?php
+class Account extends RefCounted
+{
+    public private(set) int $balance = 100;
+    public readonly string $id;
+    protected int $internal_code = 7;
+    private string $secret = 'xyz';
+
+    private function audit(): void {}
+    protected function reset_code(): void {}
+}
+"#;
+    let sub_src = r#"<?php
+class SavingsAccount extends Account
+{
+    public function inspect(Account $other): int
+    {
+        $other->reset_code();
+        return $other->internal_code + $other->balance;
+    }
+}
+"#;
+    let outsider_read_private = r#"<?php
+class Outsider extends RefCounted
+{
+    public function leak(Account $acc): string
+    {
+        return $acc->secret;
+    }
+}
+"#;
+    let outsider_write_private_set = r#"<?php
+class Outsider extends RefCounted
+{
+    public function hack(Account $acc): void
+    {
+        $acc->balance = 999999;
+    }
+}
+"#;
+    let outsider_call_private = r#"<?php
+class Outsider extends RefCounted
+{
+    public function hack(Account $acc): void
+    {
+        $acc->audit();
+    }
+}
+"#;
+    let outsider_read_protected = r#"<?php
+class Outsider extends RefCounted
+{
+    public function peek(Account $acc): int
+    {
+        return $acc->internal_code;
+    }
+}
+"#;
+    let outsider_write_readonly = r#"<?php
+class Outsider extends RefCounted
+{
+    public function mutate(Account $acc): void
+    {
+        $acc->id = 'abc';
+    }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(base_src).unwrap();
+    symbols.register_source(sub_src).unwrap();
+
+    // Subclass accessing protected & reading public private(set) is allowed
+    assert!(transpile_with_symbols(sub_src, &symbols).is_ok());
+
+    // Outsider violations must fail
+    assert!(transpile_with_symbols(outsider_read_private, &symbols).is_err());
+    assert!(transpile_with_symbols(outsider_write_private_set, &symbols).is_err());
+    assert!(transpile_with_symbols(outsider_call_private, &symbols).is_err());
+    assert!(transpile_with_symbols(outsider_read_protected, &symbols).is_err());
+    assert!(transpile_with_symbols(outsider_write_readonly, &symbols).is_err());
+}
+
+#[test]
 fn transpiles_enum_and_cross_file_references_with_pipes_and_closure_pfa() {
     let elem_src = include_str!("../../../scripts/damage_element.phun");
     let calc_src = include_str!("../../../scripts/damage_calculator.phun");

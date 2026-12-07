@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TypeExpr};
+use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TypeExpr, Visibility};
 use crate::error::TranspileError;
 use crate::parse;
 
@@ -25,7 +25,15 @@ pub struct InterfaceInfo {
     pub methods: Vec<InterfaceMethodSig>,
 }
 
-/// Cross-file symbol table holding top-level declarations (enums, interfaces, classes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberAccessInfo {
+    pub visibility: Visibility,
+    pub set_visibility: Option<Visibility>,
+    pub is_readonly: bool,
+    pub is_property: bool,
+}
+
+/// Cross-file symbol table holding top-level declarations (enums, interfaces, classes, visibility).
 ///
 /// Designed to be populated across a project directory (CLI) or cached per-project
 /// inside a Godot 4 GDExtension.
@@ -33,7 +41,10 @@ pub struct InterfaceInfo {
 pub struct SymbolTable {
     pub enums: HashMap<String, EnumKind>,
     pub interfaces: HashMap<String, InterfaceInfo>,
+    pub class_parents: HashMap<String, String>,
     pub class_methods: HashMap<(String, String), TypeExpr>,
+    pub class_props: HashMap<(String, String), TypeExpr>,
+    pub class_members: HashMap<(String, String), MemberAccessInfo>,
 }
 
 impl SymbolTable {
@@ -51,6 +62,42 @@ impl SymbolTable {
 
     pub fn is_interface(&self, name: &str) -> bool {
         self.interfaces.contains_key(name)
+    }
+
+    pub fn is_subclass_of(&self, child: &str, ancestor: &str) -> bool {
+        if child == ancestor {
+            return true;
+        }
+        let mut cur = child;
+        let mut seen = HashSet::new();
+        while let Some(parent) = self.class_parents.get(cur) {
+            if !seen.insert(cur) {
+                break;
+            }
+            if parent == ancestor {
+                return true;
+            }
+            cur = parent.as_str();
+        }
+        false
+    }
+
+    pub fn lookup_member_access(&self, class: &str, member: &str) -> Option<MemberAccessInfo> {
+        let mut cur = class;
+        let mut seen = HashSet::new();
+        loop {
+            if let Some(info) = self.class_members.get(&(cur.to_string(), member.to_string())) {
+                return Some(*info);
+            }
+            if !seen.insert(cur) {
+                break;
+            }
+            let Some(parent) = self.class_parents.get(cur) else {
+                break;
+            };
+            cur = parent.as_str();
+        }
+        None
     }
 
     /// Collect all required methods for an interface, recursively including extended interfaces.
@@ -100,6 +147,15 @@ impl SymbolTable {
                     if let Some(t) = ret {
                         self.class_methods.insert((e.name.clone(), m.name.clone()), t);
                     }
+                    self.class_members.insert(
+                        (e.name.clone(), m.name.clone()),
+                        MemberAccessInfo {
+                            visibility: m.visibility,
+                            set_visibility: None,
+                            is_readonly: false,
+                            is_property: false,
+                        },
+                    );
                 }
             }
             FileItem::Interface(iface) => {
@@ -132,15 +188,79 @@ impl SymbolTable {
                 );
             }
             FileItem::Class(c) => {
+                if let Some(parent) = &c.parent {
+                    self.class_parents.insert(c.name.clone(), parent.clone());
+                }
                 for member in &c.members {
-                    if let ClassMember::Method(m) = member {
-                        let ret = m
-                            .doc
-                            .as_ref()
-                            .and_then(|d| d.return_type.clone())
-                            .or_else(|| m.return_type.clone());
-                        if let Some(t) = ret {
-                            self.class_methods.insert((c.name.clone(), m.name.clone()), t);
+                    match member {
+                        ClassMember::Const(cn) => {
+                            self.class_members.insert(
+                                (c.name.clone(), cn.name.clone()),
+                                MemberAccessInfo {
+                                    visibility: cn.visibility,
+                                    set_visibility: None,
+                                    is_readonly: true,
+                                    is_property: false,
+                                },
+                            );
+                        }
+                        ClassMember::Property(p) => {
+                            let ty = p
+                                .doc
+                                .as_ref()
+                                .and_then(|d| d.find_var(&p.name).cloned())
+                                .or_else(|| p.ty.clone());
+                            if let Some(t) = ty {
+                                self.class_props.insert((c.name.clone(), p.name.clone()), t);
+                            }
+                            self.class_members.insert(
+                                (c.name.clone(), p.name.clone()),
+                                MemberAccessInfo {
+                                    visibility: p.visibility,
+                                    set_visibility: p.set_visibility,
+                                    is_readonly: p.is_readonly,
+                                    is_property: true,
+                                },
+                            );
+                        }
+                        ClassMember::Method(m) => {
+                            let ret = m
+                                .doc
+                                .as_ref()
+                                .and_then(|d| d.return_type.clone())
+                                .or_else(|| m.return_type.clone());
+                            if let Some(t) = ret {
+                                self.class_methods.insert((c.name.clone(), m.name.clone()), t);
+                            }
+                            self.class_members.insert(
+                                (c.name.clone(), m.name.clone()),
+                                MemberAccessInfo {
+                                    visibility: m.visibility,
+                                    set_visibility: None,
+                                    is_readonly: false,
+                                    is_property: false,
+                                },
+                            );
+                            // Constructor property promotion registers promoted properties too
+                            if m.name == "__construct" {
+                                for p in &m.params {
+                                    if let Some(vis) = p.visibility {
+                                        if let Some(t) = &p.ty {
+                                            self.class_props
+                                                .insert((c.name.clone(), p.name.clone()), t.clone());
+                                        }
+                                        self.class_members.insert(
+                                            (c.name.clone(), p.name.clone()),
+                                            MemberAccessInfo {
+                                                visibility: vis,
+                                                set_visibility: p.set_visibility,
+                                                is_readonly: p.is_readonly,
+                                                is_property: true,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }

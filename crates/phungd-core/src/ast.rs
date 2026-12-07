@@ -156,6 +156,10 @@ pub struct MethodDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
+    pub attributes: Vec<Attribute>,
+    pub visibility: Option<Visibility>,
+    pub set_visibility: Option<Visibility>,
+    pub is_readonly: bool,
     pub name: String,
     pub ty: Option<TypeExpr>,
     pub default: Option<Expr>,
@@ -315,10 +319,20 @@ pub struct MatchArm {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum InterpPart {
+    Lit(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Int(String, Span),
     Float(String, Span),
     Str(String, Span),
+    InterpStr {
+        parts: Vec<InterpPart>,
+        span: Span,
+    },
     Bool(bool, Span),
     Null(Span),
     Var(String, Span),
@@ -405,6 +419,12 @@ pub enum Expr {
         body: Box<Expr>,
         span: Span,
     },
+    Closure {
+        params: Vec<Param>,
+        return_type: Option<TypeExpr>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
     Match {
         subject: Box<Expr>,
         arms: Vec<MatchArm>,
@@ -418,6 +438,15 @@ pub enum Expr {
     PostfixInc {
         target: Box<Expr>,
         is_dec: bool,
+        span: Span,
+    },
+    PrefixInc {
+        target: Box<Expr>,
+        is_dec: bool,
+        span: Span,
+    },
+    ArrayPush {
+        target: Box<Expr>,
         span: Span,
     },
     AssignExpr {
@@ -439,6 +468,7 @@ impl Expr {
             Expr::Int(_, s)
             | Expr::Float(_, s)
             | Expr::Str(_, s)
+            | Expr::InterpStr { span: s, .. }
             | Expr::Bool(_, s)
             | Expr::Null(s)
             | Expr::Var(_, s)
@@ -462,9 +492,12 @@ impl Expr {
             | Expr::Call { span: s, .. }
             | Expr::FirstClassCallable { span: s, .. }
             | Expr::ArrowFn { span: s, .. }
+            | Expr::Closure { span: s, .. }
             | Expr::Match { span: s, .. }
             | Expr::New { span: s, .. }
             | Expr::PostfixInc { span: s, .. }
+            | Expr::PrefixInc { span: s, .. }
+            | Expr::ArrayPush { span: s, .. }
             | Expr::AssignExpr { span: s, .. }
             | Expr::InstanceOf { span: s, .. } => *s,
         }

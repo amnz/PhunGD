@@ -68,6 +68,14 @@ final class Tool
 {
 }
 
+#[Attribute(Attribute::TARGET_CLASS)]
+final class Icon
+{
+    public function __construct(public string $path)
+    {
+    }
+}
+
 #[Attribute(Attribute::TARGET_PROPERTY)]
 final class Export
 {
@@ -86,6 +94,69 @@ final class ExportRange
 }
 
 #[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportGroup
+{
+    public function __construct(public string $name, public string $prefix = '')
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportSubgroup
+{
+    public function __construct(public string $name, public string $prefix = '')
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportCategory
+{
+    public function __construct(public string $name)
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportFlags
+{
+    public function __construct(string ...$names)
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportFile
+{
+    public function __construct(public string $filter = '')
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportDir
+{
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportMultiline
+{
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportColorNoAlpha
+{
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
+final class ExportNodePath
+{
+    public function __construct(string ...$types)
+    {
+    }
+}
+
+#[Attribute(Attribute::TARGET_PROPERTY)]
 final class OnReady
 {
     public function __construct(public string $path = '')
@@ -96,6 +167,14 @@ final class OnReady
 #[Attribute(Attribute::TARGET_METHOD)]
 final class Signal
 {
+}
+
+#[Attribute(Attribute::TARGET_METHOD)]
+final class Rpc
+{
+    public function __construct(string ...$modes)
+    {
+    }
 }
 
 #[Attribute(Attribute::TARGET_CLASS_CONSTANT)]

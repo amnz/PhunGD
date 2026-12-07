@@ -1,7 +1,8 @@
 use crate::ast::*;
 use crate::error::{Span, TranspileError};
+use crate::lexer::Lexer;
 use crate::phpdoc::PhpDoc;
-use crate::token::{Token, TokenKind};
+use crate::token::{InterpTokenPart, Token, TokenKind};
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -483,10 +484,47 @@ impl Parser {
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
             let span = self.current_span();
+            let attributes = self.parse_attributes()?;
+            let mut visibility = None;
+            let mut set_visibility = None;
+            let mut is_readonly = false;
+            loop {
+                match self.peek_kind() {
+                    TokenKind::Public => {
+                        self.advance();
+                        if self.match_set_modifier()? {
+                            set_visibility = Some(Visibility::Public);
+                        } else {
+                            visibility = Some(Visibility::Public);
+                        }
+                    }
+                    TokenKind::Protected => {
+                        self.advance();
+                        if self.match_set_modifier()? {
+                            set_visibility = Some(Visibility::Protected);
+                        } else {
+                            visibility = Some(Visibility::Protected);
+                        }
+                    }
+                    TokenKind::Private => {
+                        self.advance();
+                        if self.match_set_modifier()? {
+                            set_visibility = Some(Visibility::Private);
+                        } else {
+                            visibility = Some(Visibility::Private);
+                        }
+                    }
+                    TokenKind::Readonly => {
+                        self.advance();
+                        is_readonly = true;
+                    }
+                    _ => break,
+                }
+            }
             if self.check(&TokenKind::BitAnd) {
                 return Err(TranspileError::unsupported(
                     "Pass-by-reference (`&$var`) is not supported in PhunGD",
-                    span,
+                    self.current_span(),
                 ));
             }
             let ty = if !matches!(self.peek_kind(), TokenKind::Var(_)) {
@@ -507,6 +545,10 @@ impl Parser {
                 None
             };
             params.push(Param {
+                attributes,
+                visibility,
+                set_visibility,
+                is_readonly,
                 name,
                 ty,
                 default,
@@ -1091,6 +1133,24 @@ impl Parser {
                     span,
                 });
             }
+            TokenKind::PlusPlus => {
+                self.advance();
+                let target = self.parse_unary()?;
+                return Ok(Expr::PrefixInc {
+                    target: Box::new(target),
+                    is_dec: false,
+                    span,
+                });
+            }
+            TokenKind::MinusMinus => {
+                self.advance();
+                let target = self.parse_unary()?;
+                return Ok(Expr::PrefixInc {
+                    target: Box::new(target),
+                    is_dec: true,
+                    span,
+                });
+            }
             TokenKind::LParen => {
                 if let Some(cast_ty) = self.try_peek_cast() {
                     self.advance(); // (
@@ -1149,13 +1209,20 @@ impl Parser {
             match self.peek_kind() {
                 TokenKind::LBracket => {
                     let span = self.advance().span;
-                    let index = self.parse_expr()?;
-                    self.expect(&TokenKind::RBracket)?;
-                    expr = Expr::Index {
-                        target: Box::new(expr),
-                        index: Box::new(index),
-                        span,
-                    };
+                    if self.match_kind(&TokenKind::RBracket) {
+                        expr = Expr::ArrayPush {
+                            target: Box::new(expr),
+                            span,
+                        };
+                    } else {
+                        let index = self.parse_expr()?;
+                        self.expect(&TokenKind::RBracket)?;
+                        expr = Expr::Index {
+                            target: Box::new(expr),
+                            index: Box::new(index),
+                            span,
+                        };
+                    }
                 }
                 TokenKind::Arrow => {
                     let span = self.advance().span;
@@ -1282,6 +1349,32 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Str(v, span))
             }
+            TokenKind::InterpStr(raw_parts) => {
+                self.advance();
+                let mut parts = Vec::with_capacity(raw_parts.len());
+                for p in raw_parts {
+                    match p {
+                        InterpTokenPart::Lit(s) => parts.push(InterpPart::Lit(s)),
+                        InterpTokenPart::Expr(src) => {
+                            let sub_tokens = Lexer::new(&src).tokenize().map_err(|e| {
+                                TranspileError::parse(
+                                    format!("Invalid string interpolation `{src}`: {}", e.message),
+                                    span,
+                                )
+                            })?;
+                            let mut sub_parser = Parser::new(sub_tokens);
+                            let expr = sub_parser.parse_expr().map_err(|e| {
+                                TranspileError::parse(
+                                    format!("Invalid string interpolation `{src}`: {}", e.message),
+                                    span,
+                                )
+                            })?;
+                            parts.push(InterpPart::Expr(expr));
+                        }
+                    }
+                }
+                Ok(Expr::InterpStr { parts, span })
+            }
             TokenKind::True => {
                 self.advance();
                 Ok(Expr::Bool(true, span))
@@ -1326,6 +1419,7 @@ impl Parser {
             }
             TokenKind::LBracket => self.parse_array_literal(),
             TokenKind::Fn => self.parse_arrow_fn(),
+            TokenKind::Function => self.parse_closure(),
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::New => {
                 self.advance();
@@ -1384,6 +1478,41 @@ impl Parser {
             params,
             return_type,
             body: Box::new(body),
+            span,
+        })
+    }
+
+    fn parse_closure(&mut self) -> Result<Expr, TranspileError> {
+        let span = self.expect(&TokenKind::Function)?;
+        self.expect(&TokenKind::LParen)?;
+        let params = self.parse_params()?;
+        // Optional `use ($a, $b)` clause — GDScript lambdas capture outer variables automatically
+        if self.match_kind(&TokenKind::Use) {
+            self.expect(&TokenKind::LParen)?;
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                if self.check(&TokenKind::BitAnd) {
+                    return Err(TranspileError::unsupported(
+                        "Capture-by-reference (`use (&$var)`) is not supported in PhunGD",
+                        self.current_span(),
+                    ));
+                }
+                let _ = self.expect_var()?;
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+        let return_type = if self.match_kind(&TokenKind::Colon) {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        Ok(Expr::Closure {
+            params,
+            return_type,
+            body,
             span,
         })
     }

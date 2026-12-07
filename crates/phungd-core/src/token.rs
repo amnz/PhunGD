@@ -7,6 +7,12 @@ pub struct Token {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterpTokenPart {
+    Lit(String),
+    Expr(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     OpenTag,  // <?php
     CloseTag, // ?>
@@ -18,7 +24,8 @@ pub enum TokenKind {
     Var(String),   // $name -> "name"
     Int(String),   // 42, 0xFF
     Float(String), // 3.14, -1.0
-    Str(String),   // decoded string literal
+    Str(String),   // decoded plain string literal
+    InterpStr(Vec<InterpTokenPart>), // double-quoted string with $var / {$expr} interpolation
 
     // Keywords
     Class,
@@ -31,6 +38,7 @@ pub enum TokenKind {
     Const,
     Function,
     Fn,
+    Use,
     Public,
     Protected,
     Private,

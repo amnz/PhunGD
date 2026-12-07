@@ -1,5 +1,5 @@
 use crate::error::{Span, TranspileError};
-use crate::token::{Token, TokenKind};
+use crate::token::{InterpTokenPart, Token, TokenKind};
 
 pub struct Lexer<'a> {
     src: &'a [u8],
@@ -89,11 +89,8 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if b == b'"' {
-                let s = self.read_double_quoted_string(span)?;
-                tokens.push(Token {
-                    kind: TokenKind::Str(s),
-                    span,
-                });
+                let kind = self.read_double_quoted_string(span)?;
+                tokens.push(Token { kind, span });
                 continue;
             }
 
@@ -274,49 +271,154 @@ impl<'a> Lexer<'a> {
         Err(TranspileError::lex("Unterminated single-quoted string", start_span))
     }
 
-    fn read_double_quoted_string(&mut self, start_span: Span) -> Result<String, TranspileError> {
+    fn read_double_quoted_string(&mut self, start_span: Span) -> Result<TokenKind, TranspileError> {
         self.advance(); // opening "
-        let mut out = String::new();
-        while let Some(b) = self.advance() {
+        let mut parts: Vec<InterpTokenPart> = Vec::new();
+        let mut lit = String::new();
+        let mut has_expr = false;
+
+        while let Some(b) = self.peek() {
             if b == b'"' {
-                return Ok(out);
+                self.advance();
+                if !has_expr {
+                    return Ok(TokenKind::Str(lit));
+                }
+                if !lit.is_empty() {
+                    parts.push(InterpTokenPart::Lit(lit));
+                }
+                return Ok(TokenKind::InterpStr(parts));
             }
+
             if b == b'\\' {
+                self.advance();
                 let Some(esc) = self.advance() else {
                     return Err(TranspileError::lex("Unterminated escape sequence", start_span));
                 };
                 match esc {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'$' => out.push('$'),
-                    b'0' => out.push('\0'),
+                    b'n' => lit.push('\n'),
+                    b'r' => lit.push('\r'),
+                    b't' => lit.push('\t'),
+                    b'\\' => lit.push('\\'),
+                    b'"' => lit.push('"'),
+                    b'$' => lit.push('$'),
+                    b'{' => lit.push('{'),
+                    b'0' => lit.push('\0'),
                     other => {
-                        out.push('\\');
-                        out.push(other as char);
+                        lit.push('\\');
+                        lit.push(other as char);
                     }
                 }
-            } else {
-                // Handle UTF-8 multi-byte characters safely
-                if b < 0x80 {
-                    out.push(b as char);
-                } else {
-                    let char_start = self.pos - 1;
-                    let mut len = 1;
-                    while let Some(nb) = self.peek() {
-                        if (nb & 0xC0) == 0x80 {
+                continue;
+            }
+
+            // Complex interpolation: `{$expr}`
+            if b == b'{' && self.peek_at(1) == Some(b'$') {
+                if !lit.is_empty() {
+                    parts.push(InterpTokenPart::Lit(std::mem::take(&mut lit)));
+                }
+                self.advance(); // {
+                let expr_start = self.pos;
+                let mut depth = 1usize;
+                let mut in_sq = false;
+                let mut in_dq = false;
+                while let Some(ch) = self.peek() {
+                    if in_sq {
+                        self.advance();
+                        if ch == b'\\' {
                             self.advance();
-                            len += 1;
-                        } else {
-                            break;
+                        } else if ch == b'\'' {
+                            in_sq = false;
+                        }
+                        continue;
+                    }
+                    if in_dq {
+                        self.advance();
+                        if ch == b'\\' {
+                            self.advance();
+                        } else if ch == b'"' {
+                            in_dq = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        b'\'' => {
+                            in_sq = true;
+                            self.advance();
+                        }
+                        b'"' => {
+                            in_dq = true;
+                            self.advance();
+                        }
+                        b'{' => {
+                            depth += 1;
+                            self.advance();
+                        }
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let expr_src =
+                                    std::str::from_utf8(&self.src[expr_start..self.pos])
+                                        .unwrap_or("")
+                                        .to_string();
+                                self.advance(); // closing }
+                                parts.push(InterpTokenPart::Expr(expr_src));
+                                has_expr = true;
+                                break;
+                            }
+                            self.advance();
+                        }
+                        _ => {
+                            self.advance();
                         }
                     }
-                    let s = std::str::from_utf8(&self.src[char_start..char_start + len])
-                        .map_err(|_| TranspileError::lex("Invalid UTF-8 in string literal", start_span))?;
-                    out.push_str(s);
                 }
+                if depth != 0 {
+                    return Err(TranspileError::lex(
+                        "Unterminated `{$...}` string interpolation",
+                        start_span,
+                    ));
+                }
+                continue;
+            }
+
+            // Simple interpolation: `$var` or `$var->prop`
+            if b == b'$' && self.peek_at(1).is_some_and(is_ident_start) {
+                if !lit.is_empty() {
+                    parts.push(InterpTokenPart::Lit(std::mem::take(&mut lit)));
+                }
+                let expr_start = self.pos;
+                self.advance(); // $
+                let _ = self.read_ident_str();
+                if self.starts_with(b"->") && self.peek_at(2).is_some_and(is_ident_start) {
+                    self.advance_n(2);
+                    let _ = self.read_ident_str();
+                }
+                let expr_src = std::str::from_utf8(&self.src[expr_start..self.pos])
+                    .unwrap_or("")
+                    .to_string();
+                parts.push(InterpTokenPart::Expr(expr_src));
+                has_expr = true;
+                continue;
+            }
+
+            // Regular character (with UTF-8 multi-byte support)
+            let b = self.advance().unwrap();
+            if b < 0x80 {
+                lit.push(b as char);
+            } else {
+                let char_start = self.pos - 1;
+                let mut len = 1;
+                while let Some(nb) = self.peek() {
+                    if (nb & 0xC0) == 0x80 {
+                        self.advance();
+                        len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let s = std::str::from_utf8(&self.src[char_start..char_start + len])
+                    .map_err(|_| TranspileError::lex("Invalid UTF-8 in string literal", start_span))?;
+                lit.push_str(s);
             }
         }
         Err(TranspileError::lex("Unterminated double-quoted string", start_span))
@@ -563,6 +665,7 @@ fn keyword_or_ident(ident: String) -> TokenKind {
         "const" => TokenKind::Const,
         "function" => TokenKind::Function,
         "fn" => TokenKind::Fn,
+        "use" => TokenKind::Use,
         "public" => TokenKind::Public,
         "protected" => TokenKind::Protected,
         "private" => TokenKind::Private,

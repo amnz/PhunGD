@@ -24,11 +24,13 @@ VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的�
 
 ### 1. クラス・Enum・メンバー・可視性
 - `class Name extends Parent { ... }` -> `class_name Name\nextends Parent`
-- `public function __construct(...)` -> `func _init(...)`
+- `public function __construct(...)` -> `func _init(...)`（PHP 8.0+ コンストラクタ引数昇格 `public int $hp = 100` も自動でプロパティ宣言 + `self.hp = hp` へ展開）
 - `public const string NAME = "val";` -> `const NAME: String = "val"`
 - `public int $hp = 100;` -> `var hp: int = 100`
-- **可視性 (`private`, `protected`, `public private(set)`):**
-  - トランスパイル時の静的チェックにのみ使用し、出力は通常の `var` / `func`。
+- **可視性 (`private`, `protected`, `public private(set)`, `readonly`):**
+  - `SymbolTable` 経由でクラス間の不正な読み書き・メソッド呼び出しをトランスパイル時に静的検証し、出力は通常の `var` / `func`。
+- **GDScript 予約語衝突ガード:**
+  - `$match`, `$in`, `$pass`, `$is`, `$func`, `$var`, `$signal` など `$` 除去後に GDScript 予約語と衝突する変数・引数・プロパティ名はトランスパイルエラーとして検出。
 - **Property Hooks (PHP 8.4+):**
   - `public int $hp = 100 { get => ...; set => ...; }` -> GDScript の `get:` / `set(value):` 構文へ変換。
 - **親メソッド呼び出し:** `parent::_ready()` -> `super._ready()`
@@ -75,10 +77,12 @@ PHPの予約語（`array`, `object` 等）との衝突を避け、Godot 用の�
 ### 3. アトリビュート（Godotアノテーション・特殊宣言）
 PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
 
-- `#[Tool]` -> `@tool`
+- `#[Tool]` -> `@tool`、`#[Icon('res://icon.svg')]` -> `@icon("res://icon.svg")`
 - `#[Export]` / `#[ExportRange(0, 100)]` -> `@export` / `@export_range(0, 100)`
+- `#[ExportGroup(...)]`, `#[ExportSubgroup(...)]`, `#[ExportCategory(...)]`, `#[ExportFlags(...)]`, `#[ExportFile(...)]`, `#[ExportDir]`, `#[ExportMultiline]`, `#[ExportColorNoAlpha]`, `#[ExportNodePath(...)]` -> 対応する `@export_*` アノテーション
 - `#[OnReady('%ScoreLabel')] private Label $scoreLabel;` -> `@onready var scoreLabel: Label = %ScoreLabel`
 - `#[Signal] public function cleared(int $stageId): void {}` -> `signal cleared(stageId: int)`
+- `#[Rpc('any_peer', 'call_local')]` -> `@rpc("any_peer", "call_local")`
 - `#[Preload('res://scenes/cell.tscn')] private const PackedScene CELL_SCENE;`
   - ※ PHP の `const` に直接関数呼び出しは書けないため、Attribute で `const CELL_SCENE: PackedScene = preload("res://scenes/cell.tscn")` へ展開する。
 
@@ -98,6 +102,11 @@ PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
   - `[1, 2, 3]` -> `[1, 2, 3]`
   - `['a' => 1]` -> `{"a": 1}`
   - 空リテラル `[]` は期待型（左辺・戻り値・親辞書の値型）が `GDDictionary` なら `{}`、それ以外は `[]`。
+- **ダブルクォート文字列補間:**
+  - `"HP: $hp"` / `"HP: {$this->hp} (100%)"` -> `"HP: %s" % [hp]` / `"HP: %s (100%%)" % [self.hp]`（リテラル `%` は自動で `%%` エスケープ、`\$` およびシングルクォートは補間しない）
+- **配列末尾追加 & 前置/後置インクリメント:**
+  - `$arr[] = $val;` -> `arr.append(val)`
+  - `++$i;` / `$i++;` / `--$i;` / `$i--;` -> `i += 1` / `i -= 1`
 - `sprintf(fmt, a, b)` -> `fmt % [a, b]`
 - `intdiv(a, b)` -> 整数除算（`int(a) / int(b)`、既に `int` キャストや整数リテラルなら冗長な `int()` を省略）
 
@@ -118,6 +127,7 @@ PHPの構文・型システムと衝突する Godot 固有機能は組み込み�
 
 ### 6. 関数型構文（PHP 8.6 コア機能）
 - **アロー関数:** `fn($x) => expr` -> `func(x): return expr`
+- **複数行クロージャー:** `function ($x) use ($y): int { ... }` -> 複数行 `func(x) -> int:\n\t...`（GDScript が外側変数を自動キャプチャするため `use` は無視。`use (&$y)` は禁止エラー）
 - **クロージャー変数の呼び出し:** `$fn($a, $b)` -> `fn.call(a, b)`（GDScript の `Callable` 仕様に合わせて自動変換）
 - **First-class Callable:** `$this->onHit(...)` -> `self.onHit`
 - **部分関数適用 (PFA):**

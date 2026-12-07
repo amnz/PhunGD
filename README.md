@@ -40,7 +40,8 @@
 | 許可された標準関数 | **`sprintf()`**（`% [...]` へ展開）、**`intdiv()`**（整数除算）、**`typeof()`** | 上記以外の PHP レガシーグローバル関数 |
 | 型名・予約語回避 | **`GDObject`**, **`GDArray`**, **`GDDictionary`**, **`GDString`**, `callable` | PHP の素の `array` を戻り値・引数型に使う、`Object` クラス定義 |
 | ローカル変数の型 | 自明な式は自動推論。外部 Godot API の戻り値には **`/** @var Type $x */`** を付ける | 意図しない Variant の放置（Variant にしたい場合は `@var mixed`） |
-| 禁止された PHP 機能 | — | `try`/`catch`/`throw`, `&$var`（参照渡し）, `yield`, `eval`, `$$var` |
+| 変数名 | GDScript 予約語以外を使用 | `$match`, `$in`, `$pass`, `$is`, `$func`, `$var`, `$signal` 等（予約語衝突エラー） |
+| 禁止された PHP 機能 | — | `try`/`catch`/`throw`, `&$var`（参照渡し）, `use (&$var)`, `yield`, `eval`, `$$var` |
 
 ---
 
@@ -103,7 +104,8 @@ static func clamp_hp(value: int) -> int:
 
 ### 主な変換対応
 - `class Name extends Parent` → `class_name Name` + `extends Parent`
-- `__construct(...)` → `_init(...)`
+- `__construct(...)` → `_init(...)`（`public int $hp = 100` のコンストラクタ引数昇格にも対応）
+- `private` / `protected` / `public private(set)` / `readonly` はクラス間の不正アクセスをトランスパイル時に静的検証
 - `parent::foo()` → `super.foo()`
 - `self::CONST` / `self::method()` → `CONST` / `method()`
 - `$this->prop` / `$this->method()` → `self.prop` / `self.method()`
@@ -111,7 +113,9 @@ static func clamp_hp(value: int) -> int:
 - `(int)` / `(float)` / `(bool)` / `(string)` → `int()` / `float()` / `bool()` / `str()`
 - `$dict[$key] ?? $default` → `dict.get(key, default)`
 - `$x ?? $default` → `(x if x != null else default)`
-- `for ($i = $start; $i < $end; $i++)` → `for i in range(start, end):`
+- `$arr[] = $val;` → `arr.append(val)`
+- `++$i;` / `$i++;` / `--$i;` / `$i--;` → `i += 1` / `i -= 1`
+- `for ($i = $start; $i < $end; ++$i)`（または `$i++`） → `for i in range(start, end):`
 - `foreach ($arr as $v)` → `for v in arr:`
 - `foreach ($dict as $k => $v)` → `for k in dict:\n\tvar v = dict[k]`
 
@@ -453,6 +457,17 @@ var hp: int = 100:
 		self.hp = value
 ```
 
+### 4. 複数行クロージャー (`function (...) { ... }`)
+
+コールバック等で複数行書きたい場合は通常の無名関数も使えます（GDScript のラムダは外側の変数を自動キャプチャするため `use ($bonus)` の値キャプチャはそのまま動作します。参照キャプチャ `use (&$bonus)` はエラー）。
+
+```php
+$calc = function (int $x) use ($bonus): int {
+    $tmp = $x + $bonus;
+    return $tmp * 2;
+};
+```
+
 ---
 
 ## コレクションと文字列操作（`collect` / `dict` / `str`）
@@ -483,15 +498,19 @@ return dict([
 - 標準直結: `filter`, `map`, `any`, `all`, `reduce`, `is_empty`, `size`, `keys`, `values`, `has`, `get`, `append`, `pop_front`, `pop_back`, `erase`, `clear`
 - 拡張展開: `sum()`, `avg()`, `count($fn = null)`, `each($fn)`, `pluck($key)`, `first($fn, $default = null)`
 
-### 2. 文字列（`GDString` + `str()`）
+### 2. 文字列（`GDString` + `str()` + ダブルクォート補間）
 
 ```php
+// ダブルクォート文字列補間 -> `"..." % [...]` へ自動展開（リテラル `%` も自動で `%%` エスケープ）
+$msg = "HP: {$this->hp}/{$this->max_hp} (100% ready!)";
+// -> var msg: String = "HP: %s/%s (100%% ready!)" % [self.hp, self.max_hp]
+
 // 引数が string 型と確定している場合 -> `str()` を自動省略してゼロコスト展開
-$parts = str($date_key)->split('-');       // -> var parts: PackedStringArray = date_key.split("-")
+$parts = str($date_key)->split('-');             // -> var parts: PackedStringArray = date_key.split("-")
 $clean = str($input)->strip_edges()->to_lower(); // -> var clean: String = input.strip_edges().to_lower()
 
 // 引数が mixed / int 等の場合 -> `str()` キャストを自動維持
-$matched = str($k)->begins_with($prefix);  // -> var matched: bool = str(k).begins_with(prefix)
+$matched = str($k)->begins_with($prefix);        // -> var matched: bool = str(k).begins_with(prefix)
 
 // フォーマットと整数除算は sprintf / intdiv を使用
 $date = sprintf('%04d-%02d-%02d', $year, $month, $day); // -> "%04d-%02d-%02d" % [year, month, day]
