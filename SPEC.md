@@ -1,11 +1,11 @@
-# GDPHPScript (v0.2 PHP-Strict MVP) トランスパイラ仕様書
+# PhunGD (v0.2 PHP-Strict MVP) トランスパイラ仕様書
 
 ## 概要
-**100%有効なPHP 8.6構文**で記述された Godot 4 専用スクリプト（`.gdphp`）を、完全互換の `.gd` (GDScript) へ変換するトランスパイラ。
+**100%有効なPHP 8.6構文**で記述された Godot 4 専用スクリプト（`.phun`）を、完全互換の `.gd` (GDScript) へ変換するトランスパイラ。
 VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的解析をそのまま利用できるよう、PHP の構文エラーになる独自文法は一切導入しない。
 
 ## 基本設計方針
-- **ファイル先頭:** 標準の `<?php` を使用（VSCode の `files.associations` で `"*.gdphp": "php"` を設定して編集）。
+- **ファイル先頭:** 標準の `<?php` を使用（VSCode の `files.associations` で `"*.phun": "php"` を設定して編集）。
 - **1ファイル = 1クラス:** `class Foo extends Bar` -> `class_name Foo` + `extends Bar`。`namespace` は非サポート。
 - **実行基盤:** 100% GDScript VM 上で実行（独自ランタイム不要）。
 - **切り捨てるPHPの負債:** 例外（`try/catch/throw`）、参照渡し（`&$var`）、`yield`、緩い比較（`==` / `!=`）、可変変数（`$$var`）、`eval`、マジックメソッド（`__call` 等）、`array_*` 組み込み関数群。
