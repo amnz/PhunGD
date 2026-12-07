@@ -1,0 +1,129 @@
+name: Release (CLI + Godot GDExtension Addon)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI & GDExtension (release)
+        run: cargo build --workspace --release
+
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/addon/bin, dist/cli | Out-Null
+          Copy-Item target/release/phungd_gdext.dll dist/addon/bin/phungd_gdext.windows.x86_64.dll
+          Copy-Item target/release/phungd.exe dist/cli/phungd-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-windows
+          path: dist/
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI & GDExtension (release)
+        run: cargo build --workspace --release
+
+      - name: Stage Linux artifacts
+        run: |
+          mkdir -p dist/addon/bin dist/cli
+          cp target/release/libphungd_gdext.so dist/addon/bin/libphungd_gdext.linux.x86_64.so
+          cp target/release/phungd dist/cli/phungd-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-linux
+          path: dist/
+
+  build-macos:
+    name: Build macOS (Universal arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build arm64
+        run: cargo build --workspace --release --target aarch64-apple-darwin
+
+      - name: Build x86_64
+        run: cargo build --workspace --release --target x86_64-apple-darwin
+
+      - name: Create Universal binaries with lipo
+        run: |
+          mkdir -p dist/addon/bin dist/cli
+          lipo -create \
+            target/aarch64-apple-darwin/release/libphungd_gdext.dylib \
+            target/x86_64-apple-darwin/release/libphungd_gdext.dylib \
+            -output dist/addon/bin/libphungd_gdext.macos.universal.dylib
+          lipo -create \
+            target/aarch64-apple-darwin/release/phungd \
+            target/x86_64-apple-darwin/release/phungd \
+            -output dist/cli/phungd-macos-universal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-macos
+          path: dist/
+
+  package:
+    name: Package Godot Addon & Release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble Godot Addon zip & CLI binaries
+        run: |
+          mkdir -p release_pkg/addons/phungd/bin release_pkg/stubs release_out
+          cp addons/phungd/plugin.cfg release_pkg/addons/phungd/
+          cp addons/phungd/phungd.gdextension release_pkg/addons/phungd/
+          cp addons/phungd/plugin.gd release_pkg/addons/phungd/
+          cp stubs/phungd_stubs.php release_pkg/stubs/
+          cp artifacts/build-windows/addon/bin/* release_pkg/addons/phungd/bin/
+          cp artifacts/build-linux/addon/bin/* release_pkg/addons/phungd/bin/
+          cp artifacts/build-macos/addon/bin/* release_pkg/addons/phungd/bin/
+
+          (cd release_pkg && zip -r ../release_out/phungd-godot-addon.zip addons stubs)
+          cp artifacts/build-windows/cli/* release_out/
+          cp artifacts/build-linux/cli/* release_out/
+          cp artifacts/build-macos/cli/* release_out/
+          ls -lh release_out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phungd-release-bundle
+          path: release_out/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_out/*
+          generate_release_notes: true

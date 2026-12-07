@@ -186,4 +186,5 @@ PHP 標準の `array_*` / `str_*` 関数群は廃止し、Godot 標準の `snake
 
 - `crates/phungd-core`: 外部依存ゼロの純粋 Rust トランスパイラライブラリ（`parse`, `transpile`, `transpile_with_symbols`, `SymbolTable`, `GodotApi`, `GodotTypeIndex`）
 - `crates/phungd-cli`: CLI バイナリ（`phungd` — `build` / `--watch` 監視 / `check` 検証 / `gen-stubs` スタブ自動生成）
-- `crates/phungd-gdext` *(将来)*: `phungd-core` をそのままリンクする Godot 4 GDExtension クレート
+- `crates/phungd-gdext`: `phungd-core` をそのままリンクする Godot 4 GDExtension ライブラリ（`PhunGDTranspiler` クラスを公開）
+- `addons/phungd/`: 薄い GDScript `EditorPlugin`（保存時自動トランスパイル・ツールメニュー・エラー表示）+ `phungd.gdextension`（GitHub Actions により Windows / Linux / macOS Universal バイナリを自動ビルド）

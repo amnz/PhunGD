@@ -1,0 +1,12 @@
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = 4.4
+reloadable = true
+
+[libraries]
+windows.debug.x86_64 = "res://addons/phungd/bin/phungd_gdext.windows.x86_64.dll"
+windows.release.x86_64 = "res://addons/phungd/bin/phungd_gdext.windows.x86_64.dll"
+linux.debug.x86_64 = "res://addons/phungd/bin/libphungd_gdext.linux.x86_64.so"
+linux.release.x86_64 = "res://addons/phungd/bin/libphungd_gdext.linux.x86_64.so"
+macos.debug = "res://addons/phungd/bin/libphungd_gdext.macos.universal.dylib"
+macos.release = "res://addons/phungd/bin/libphungd_gdext.macos.universal.dylib"

@@ -670,15 +670,21 @@ cargo run -p phungd-cli -- gen-stubs --from-godot
 PhunGD/
 ├── Cargo.toml                         # Rust Cargo Workspace
 ├── SPEC.md                            # 言語・トランスパイラ詳細仕様書
+├── .github/workflows/
+│   ├── ci.yml                         # 3 OS 自動テスト & GDExtension ビルドチェック
+│   └── release.yml                    # Windows / Linux / macOS Universal 自動ビルド & Addon zip 配布
 ├── .vscode/
 │   └── settings.json                  # *.phun の PHP 関連付け・Intelephense 設定
+├── addons/phungd/                     # Godot 4 エディタプラグイン（パターン A: 自動トランスパイラ）
+│   ├── plugin.cfg                     # EditorPlugin メタデータ
+│   ├── phungd.gdextension             # 3 OS 向け GDExtension ライブラリ定義
+│   └── plugin.gd                      # 薄い EditorPlugin ラッパー（自動監視・ツールメニュー）
 ├── stubs/
-│   ├── phungd_stubs.php               # PhunGD 固有のスタブ（GDArray / GDDictionary / GDString / Attributes / ヘルパー）
-│   ├── godot_stubs.php                # Godot 4 全 API の PHP スタブ（`phungd gen-stubs --from-godot` で自動生成）
-│   └── godot_api_types.json           # トランスパイラ用 Godot API 型インデックス（自動生成）
+│   └── phungd_stubs.php               # PhunGD 固有のスタブ（godot_stubs.php 等は gen-stubs で自動生成）
 ├── crates/
 │   ├── phungd-core/                   # トランスパイラ本体（外部依存ゼロ・GDExtension 流用前提）
-│   └── phungd-cli/                    # CLI バイナリ（phungd: build / --watch / check / gen-stubs）
+│   ├── phungd-cli/                    # CLI バイナリ（phungd: build / --watch / check / gen-stubs）
+│   └── phungd-gdext/                  # Godot 4 GDExtension ブリッジ（PhunGDTranspiler クラス）
 └── scripts/                           # サンプルスクリプト群（.gd リファレンス & .phun 実装）
     ├── stats_manager.phun             # 統計・セーブ管理（Null合体・match・Collection・str() 等）
     ├── damage_element.phun            # Enum 定義サンプル
