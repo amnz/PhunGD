@@ -41,6 +41,8 @@ impl Parser {
 
         let item = if self.check(&TokenKind::Enum) {
             FileItem::Enum(self.parse_enum(attributes, doc)?)
+        } else if self.check(&TokenKind::Interface) {
+            FileItem::Interface(self.parse_interface(attributes, doc)?)
         } else {
             FileItem::Class(self.parse_class(attributes, doc)?)
         };
@@ -129,6 +131,74 @@ impl Parser {
         })
     }
 
+    fn parse_interface(
+        &mut self,
+        attributes: Vec<Attribute>,
+        doc: Option<PhpDoc>,
+    ) -> Result<InterfaceDecl, TranspileError> {
+        let span = self.expect(&TokenKind::Interface)?;
+        let name = self.expect_ident()?;
+        let mut extends = Vec::new();
+        if self.match_kind(&TokenKind::Extends) {
+            loop {
+                extends.push(self.expect_ident()?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let mdoc = self.take_doc_comments();
+            let _mattrs = self.parse_attributes()?;
+            let mdoc = self.take_doc_comments().or(mdoc);
+            let mspan = self.current_span();
+            let mut is_static = false;
+            loop {
+                match self.peek_kind() {
+                    TokenKind::Public | TokenKind::Protected | TokenKind::Private => {
+                        self.advance();
+                    }
+                    TokenKind::Static => {
+                        self.advance();
+                        is_static = true;
+                    }
+                    _ => break,
+                }
+            }
+            self.expect(&TokenKind::Function)?;
+            let mname = self.expect_member_name()?;
+            self.expect(&TokenKind::LParen)?;
+            let params = self.parse_params()?;
+            let return_type = if self.match_kind(&TokenKind::Colon) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Semi)?;
+            methods.push(InterfaceMethod {
+                doc: mdoc,
+                is_static,
+                name: mname,
+                params,
+                return_type,
+                span: mspan,
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+
+        Ok(InterfaceDecl {
+            attributes,
+            doc,
+            name,
+            extends,
+            methods,
+            span,
+        })
+    }
+
     fn parse_class(
         &mut self,
         attributes: Vec<Attribute>,
@@ -141,6 +211,15 @@ impl Parser {
         } else {
             None
         };
+        let mut implements = Vec::new();
+        if self.match_kind(&TokenKind::Implements) {
+            loop {
+                implements.push(self.expect_ident()?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
 
         self.expect(&TokenKind::LBrace)?;
         let mut members = Vec::new();
@@ -155,6 +234,7 @@ impl Parser {
             doc,
             name,
             parent,
+            implements,
             members,
             span,
         })
@@ -1026,7 +1106,21 @@ impl Parser {
             }
             _ => {}
         }
-        self.parse_postfix()
+        self.parse_instanceof()
+    }
+
+    fn parse_instanceof(&mut self) -> Result<Expr, TranspileError> {
+        let expr = self.parse_postfix()?;
+        if self.check(&TokenKind::InstanceOf) {
+            let span = self.advance().span;
+            let class = self.expect_ident()?;
+            return Ok(Expr::InstanceOf {
+                expr: Box::new(expr),
+                class,
+                span,
+            });
+        }
+        Ok(expr)
     }
 
     fn try_peek_cast(&self) -> Option<String> {

@@ -61,11 +61,19 @@ fn run() -> Result<(), String> {
         collect_phun_files(&input, &mut files)?;
 
         let symbols = build_symbol_table(&files);
+        let mut emitted = 0;
+        let mut erased = 0;
         for path in &files {
             let source = fs::read_to_string(path)
                 .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
             let gdscript = phungd_core::transpile_with_symbols(&source, &symbols)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
+
+            if gdscript.is_empty() {
+                println!("{} -> (interface erased, no .gd emitted)", path.display());
+                erased += 1;
+                continue;
+            }
 
             let out = if let Some(root) = output_path.as_deref() {
                 let rel = path.strip_prefix(&input).unwrap_or(path);
@@ -76,12 +84,13 @@ fn run() -> Result<(), String> {
 
             write_output(&out, &gdscript)?;
             println!("{} -> {}", path.display(), out.display());
+            emitted += 1;
         }
-        println!("Transpiled {} file(s).", files.len());
+        println!("Transpiled {emitted} file(s) ({erased} interface(s) erased).");
         return Ok(());
     }
 
-    // Single file mode: scan sibling .phun files to resolve cross-file enums/symbols
+    // Single file mode: scan sibling .phun files to resolve cross-file enums/interfaces/symbols
     let mut sibling_files = Vec::new();
     if let Some(parent) = input.parent() {
         let dir = if parent.as_os_str().is_empty() {
@@ -102,6 +111,8 @@ fn run() -> Result<(), String> {
 
     if to_stdout {
         print!("{gdscript}");
+    } else if gdscript.is_empty() {
+        println!("{} -> (interface erased, no .gd emitted)", input.display());
     } else {
         let out = output_path.unwrap_or_else(|| input.with_extension("gd"));
         write_output(&out, &gdscript)?;

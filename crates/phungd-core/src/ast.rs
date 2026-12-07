@@ -6,10 +6,37 @@ pub struct File {
     pub item: FileItem,
 }
 
+impl File {
+    pub fn is_interface(&self) -> bool {
+        matches!(self.item, FileItem::Interface(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileItem {
     Class(ClassDecl),
     Enum(EnumDecl),
+    Interface(InterfaceDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceDecl {
+    pub attributes: Vec<Attribute>,
+    pub doc: Option<PhpDoc>,
+    pub name: String,
+    pub extends: Vec<String>,
+    pub methods: Vec<InterfaceMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceMethod {
+    pub doc: Option<PhpDoc>,
+    pub is_static: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +69,7 @@ pub struct ClassDecl {
     pub doc: Option<PhpDoc>,
     pub name: String,
     pub parent: Option<String>,
+    pub implements: Vec<String>,
     pub members: Vec<ClassMember>,
     pub span: Span,
 }
@@ -398,6 +426,11 @@ pub enum Expr {
         value: Box<Expr>,
         span: Span,
     },
+    InstanceOf {
+        expr: Box<Expr>,
+        class: String,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -432,7 +465,8 @@ impl Expr {
             | Expr::Match { span: s, .. }
             | Expr::New { span: s, .. }
             | Expr::PostfixInc { span: s, .. }
-            | Expr::AssignExpr { span: s, .. } => *s,
+            | Expr::AssignExpr { span: s, .. }
+            | Expr::InstanceOf { span: s, .. } => *s,
         }
     }
 }

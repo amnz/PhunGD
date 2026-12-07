@@ -1,0 +1,21 @@
+<?php
+
+class CombatResolver extends RefCounted
+{
+    public function strike(Damageable $target, float $raw_damage, DamageElement $elem): float
+    {
+        if (!$target->is_alive()) {
+            return 0.0;
+        }
+        $dealt = $target->take_damage($raw_damage, $elem);
+        return $dealt;
+    }
+
+    public function try_strike(mixed $candidate, float $raw_damage, DamageElement $elem): float
+    {
+        if ($candidate instanceof Damageable) {
+            return $this->strike($candidate, $raw_damage, $elem);
+        }
+        return -1.0;
+    }
+}

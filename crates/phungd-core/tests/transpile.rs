@@ -207,6 +207,60 @@ class StrDemo extends RefCounted
 }
 
 #[test]
+fn transpiles_interfaces_with_type_erasure_and_static_checks() {
+    let elem_src = include_str!("../../../scripts/damage_element.phun");
+    let iface_src = include_str!("../../../scripts/damageable.phun");
+    let dummy_src = include_str!("../../../scripts/training_dummy.phun");
+    let combat_src = include_str!("../../../scripts/combat_resolver.phun");
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(elem_src).unwrap();
+    symbols.register_source(iface_src).unwrap();
+    symbols.register_source(dummy_src).unwrap();
+    symbols.register_source(combat_src).unwrap();
+
+    // Interface itself is erased to empty output (zero runtime cost)
+    let iface_gd = transpile_with_symbols(iface_src, &symbols).expect("interface should transpile");
+    assert!(iface_gd.is_empty());
+
+    // Implementing class strips `implements` and compiles cleanly
+    let dummy_gd = transpile_with_symbols(dummy_src, &symbols).expect("dummy should transpile");
+    assert!(dummy_gd.starts_with("class_name TrainingDummy\nextends RefCounted\n"));
+    assert!(!dummy_gd.contains("implements"));
+
+    // Consumer erases `Damageable` param to `Object`, infers return type, and expands `instanceof`
+    let combat_gd = transpile_with_symbols(combat_src, &symbols).expect("combat should transpile");
+    assert!(combat_gd.contains("func strike(target: Object, raw_damage: float, elem: DamageElement.Type) -> float:"));
+    assert!(combat_gd.contains("var dealt: float = target.take_damage(raw_damage, elem)"));
+    assert!(combat_gd.contains("if (candidate != null and candidate.has_method(\"take_damage\") and candidate.has_method(\"is_alive\") and candidate.has_method(\"get_display_name\")):"));
+
+    // Missing required method fails at transpile time
+    let broken_class = r#"<?php
+class BrokenDummy extends RefCounted implements Damageable
+{
+    public function is_alive(): bool { return false; }
+}
+"#;
+    let err = transpile_with_symbols(broken_class, &symbols).unwrap_err();
+    assert!(err.message.contains("take_damage"));
+
+    // Extended interface chain verification + class `instanceof` -> `is`
+    let parent_iface = "<?php interface Identifiable { public function get_id(): int; }";
+    let child_iface = "<?php interface NamedEntity extends Identifiable { public function get_name(): string; }";
+    let mut s2 = SymbolTable::new();
+    s2.register_source(parent_iface).unwrap();
+    s2.register_source(child_iface).unwrap();
+
+    let missing_parent_method = "<?php class Bad implements NamedEntity { public function get_name(): string { return ''; } }";
+    let err2 = transpile_with_symbols(missing_parent_method, &s2).unwrap_err();
+    assert!(err2.message.contains("get_id"));
+
+    let class_is = "<?php class Check { public function is_node(mixed $x): bool { return $x instanceof Node; } }";
+    let class_is_gd = transpile_with_symbols(class_is, &s2).unwrap();
+    assert!(class_is_gd.contains("return x is Node"));
+}
+
+#[test]
 fn transpiles_enum_and_cross_file_references_with_pipes_and_closure_pfa() {
     let elem_src = include_str!("../../../scripts/damage_element.phun");
     let calc_src = include_str!("../../../scripts/damage_calculator.phun");

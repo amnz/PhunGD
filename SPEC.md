@@ -6,9 +6,10 @@ VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的�
 
 ## 基本設計方針
 - **ファイル先頭:** 標準の `<?php` を使用（VSCode の `files.associations` および `intelephense.files.associations` で `*.phun` を PHP 扱いとして編集）。
-- **1ファイル = 1クラス（または 1 Enum）:**
+- **1ファイル = 1クラス（または 1 Enum / 1 Interface）:**
   - `class Foo extends Bar` -> `class_name Foo` + `extends Bar`
   - `enum Foo: int` -> `class_name Foo` + `extends RefCounted` + `enum Type { ... }` + 定数エイリアス
+  - `interface Foo` -> コンパイル時契約のみ（`.gd` は出力しないゼロコスト型消去）
   - `namespace` は非サポート。
 - **実行基盤:** 100% GDScript VM 上で実行（独自ランタイム不要）。
 - **切り捨てるPHPの負債（トランスパイルエラーとして禁止）:**
@@ -38,6 +39,16 @@ VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的�
     - プロジェクト内の `.phun` 群を事前スキャン（`SymbolTable`）し、別ファイルでの型注釈 `DamageElement $elem` を `elem: DamageElement.Type` へ自動解決する（`@export` でのインスペクタードロップダウン対応）。
   - `string` Backed Enum（`enum StatusKey: string`）:
     - `const Burn: String = "burn"` として展開し、型注釈は `String` へ解決する。
+- **Interface（静的チェック + ゼロコスト型消去）:**
+  - `interface Damageable { public function take_damage(float $amount): float; }`（`extends` による親インターフェース継承もサポート）:
+    - 実行時の `.gd` ファイルは出力せず、プロジェクト横断の `SymbolTable` に契約として登録。
+  - `class Enemy extends Node implements Damageable`:
+    - トランスパイル時に必須メソッド・`static` 修飾子・引数数の互換性を静的検証し、出力 `.gd` からは `implements` を消去する。
+  - 別ファイルからの型注釈 `Damageable $target`:
+    - `SymbolTable` 経由で `target: Object` へ型消去する（メソッド呼び出しの戻り値型推論も維持）。
+  - `$x instanceof T`:
+    - `T` が Interface なら `($x != null and $x.has_method("m1") and ...)` へ展開。
+    - `T` が通常クラスなら GDScript ネイティブの `x is T` へ展開。
 
 ### 2. 型システム・ジェネリクス・ローカル変数の静的型付け
 PHPの予約語（`array`, `object` 等）との衝突を避け、Godot 用のスタブクラス `GDObject` / `GDArray` / `GDDictionary` / `GDString` を使用する。ジェネリクスは PHPDoc から読み取る。

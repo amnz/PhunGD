@@ -22,6 +22,9 @@ pub enum TokenKind {
 
     // Keywords
     Class,
+    Interface,
+    Implements,
+    InstanceOf,
     Enum,
     Case,
     Extends,

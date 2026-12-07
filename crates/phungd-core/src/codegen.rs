@@ -37,14 +37,64 @@ impl Codegen {
         self.symbols.register_file(file);
         match &file.item {
             FileItem::Class(class) => {
+                self.validate_implements(class)?;
                 self.collect_class_signatures(class);
                 self.emit_class(class)?;
             }
             FileItem::Enum(enum_decl) => {
                 self.emit_enum(enum_decl)?;
             }
+            FileItem::Interface(_) => {
+                // Interfaces are compile-time contracts erased to zero runtime cost.
+                return Ok(String::new());
+            }
         }
         Ok(self.out)
+    }
+
+    fn validate_implements(&self, class: &ClassDecl) -> Result<(), TranspileError> {
+        for iface_name in &class.implements {
+            if !self.symbols.is_interface(iface_name) {
+                continue;
+            }
+            let required = self.symbols.all_interface_methods(iface_name);
+            for req in required {
+                let found = class.members.iter().find_map(|m| match m {
+                    ClassMember::Method(method) if method.name == req.name => Some(method),
+                    _ => None,
+                });
+                let Some(method) = found else {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Class `{}` implements `{}` but does not implement required method `{}()`",
+                            class.name, iface_name, req.name
+                        ),
+                        Some(class.span),
+                    ));
+                };
+                if method.is_static != req.is_static {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Method `{}::{}()` static modifier does not match interface `{}`",
+                            class.name, req.name, iface_name
+                        ),
+                        Some(method.span),
+                    ));
+                }
+                let impl_required = method.params.iter().filter(|p| p.default.is_none()).count();
+                let impl_total = method.params.len();
+                if impl_required > req.required_params || impl_total < req.required_params {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Method `{}::{}()` parameter count is incompatible with interface `{}` (expected at least {} parameter(s))",
+                            class.name, req.name, iface_name, req.required_params
+                        ),
+                        Some(method.span),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit_enum(&mut self, e: &EnumDecl) -> Result<(), TranspileError> {
@@ -850,7 +900,10 @@ impl Codegen {
                 let inner = self.render_expr(expr, None)?;
                 let needs_parens = matches!(
                     expr.as_ref(),
-                    Expr::Binary { .. } | Expr::Ternary { .. } | Expr::Coalesce { .. }
+                    Expr::Binary { .. }
+                        | Expr::Ternary { .. }
+                        | Expr::Coalesce { .. }
+                        | Expr::InstanceOf { .. }
                 );
                 let inner = if needs_parens {
                     format!("({inner})")
@@ -1042,6 +1095,32 @@ impl Codegen {
                     AssignOp::CoalesceAssign => "=",
                 };
                 Ok(format!("{t} {op_str} {v}"))
+            }
+            Expr::InstanceOf { expr, class, .. } => {
+                let e = self.render_expr(expr, None)?;
+                if self.symbols.is_interface(class) {
+                    let methods = self.symbols.all_interface_methods(class);
+                    if methods.is_empty() {
+                        return Ok(format!("({e} is Object)"));
+                    }
+                    if is_simple_var_or_prop(expr) {
+                        let checks: Vec<String> = methods
+                            .iter()
+                            .map(|m| format!("{e}.has_method(\"{}\")", m.name))
+                            .collect();
+                        return Ok(format!("({e} != null and {})", checks.join(" and ")));
+                    }
+                    let checks: Vec<String> = methods
+                        .iter()
+                        .map(|m| format!("__o.has_method(\"{}\")", m.name))
+                        .collect();
+                    return Ok(format!(
+                        "(func(__o): return __o != null and {}).call({e})",
+                        checks.join(" and ")
+                    ));
+                }
+                let gd_class = map_class_name(class);
+                Ok(format!("{e} is {gd_class}"))
             }
         }
     }
@@ -1580,6 +1659,14 @@ impl Codegen {
                     if let Some(ret) = self.method_return_types.get(method) {
                         return Some(ret.clone());
                     }
+                } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
+                    if let Some(ret) = self
+                        .symbols
+                        .class_methods
+                        .get(&(target_cls, method.clone()))
+                    {
+                        return Some(ret.clone());
+                    }
                 }
                 match method.as_str() {
                     "sum" | "avg" | "to_float" => Some(TypeExpr::Named("float".to_string())),
@@ -1686,6 +1773,7 @@ impl Codegen {
                 }
             }
             Expr::New { class, .. } => Some(TypeExpr::Named(class.clone())),
+            Expr::InstanceOf { .. } => Some(TypeExpr::Named("bool".to_string())),
             _ => None,
         }
     }
@@ -1790,11 +1878,17 @@ fn render_gd_type(ty: &TypeExpr, symbols: &SymbolTable) -> Option<String> {
             "GDDictionary" => Some("Dictionary".to_string()),
             "GDObject" => Some("Object".to_string()),
             "mixed" | "array" | "null" => None,
-            other => match symbols.get_enum(other) {
-                Some(EnumKind::Pure | EnumKind::Int) => Some(format!("{other}.Type")),
-                Some(EnumKind::String) => Some("String".to_string()),
-                None => Some(other.to_string()),
-            },
+            other => {
+                if symbols.is_interface(other) {
+                    Some("Object".to_string())
+                } else {
+                    match symbols.get_enum(other) {
+                        Some(EnumKind::Pure | EnumKind::Int) => Some(format!("{other}.Type")),
+                        Some(EnumKind::String) => Some("String".to_string()),
+                        None => Some(other.to_string()),
+                    }
+                }
+            }
         },
         TypeExpr::Generic { name, args } => match name.as_str() {
             "GDArray" => {

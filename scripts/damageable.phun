@@ -1,0 +1,10 @@
+<?php
+
+interface Damageable
+{
+    public function take_damage(float $amount, DamageElement $elem): float;
+
+    public function is_alive(): bool;
+
+    public function get_display_name(): string;
+}
