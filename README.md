@@ -3,27 +3,91 @@
 **PhunGD** (`.phun`) は、**100% 有効なモダン PHP（PHP 8.6 準拠）** で Godot 4 スクリプトを記述し、ランタイム依存ゼロのネイティブ **GDScript (`.gd`)** へ変換する Rust 製トランスパイラです。
 
 - **ゼロランタイム:** 100% ネイティブ GDScript へ展開され、Godot 4 の GDScript VM 上でそのまま動作します。
-- **モダン PHP 8.6 構文:** `enum`、`interface`、`match`、Property Hooks、`public private(set)`、Attributes、パイプ演算子 (`|>`)、部分関数適用 (PFA: `?`)、First-class Callable (`...`) をサポート。
+- **モダン PHP 8.6 構文:** `enum`、`interface`、`trait`、`match`、Property Hooks、`public private(set)`、Attributes、パイプ演算子 (`|>`)、部分関数適用 (PFA: `?`)、First-class Callable (`...`) をサポート。
 - **古い PHP 記法の排除:** `array_*` / `str_*` などのグローバル関数群や緩い比較 (`==`) 等のレガシー構文は禁止し、Godot 標準の `snake_case` メソッドチェーンへ統一します。
 - **既存 PHP ツール対応:** VSCode（Intelephense）や PHPStan の型補完・静的解析を活用できます。
-- **GDExtension 流用前提:** トランスパイラ本体（`phungd-core`）は外部依存ゼロの純粋 Rust ライブラリとして分離されており、将来の Godot 4 GDExtension（`godot-rust/gdext`）へそのまま組み込めます。
+- **Godot 4 GDExtension プラグイン対応:** Godot エディタ上で `.phun` の保存を自動検知して `.gd` を生成するエディタプラグイン（`addons/phungd/`）と CLI の両方を提供しています（実行時エクスポートに DLL 同梱不要）。
+
+---
+
+## インストール（Godot 4 GDExtension プラグイン）
+
+**対応バージョン:** Godot 4.4 以降（4.4 / 4.5 / 4.6 / 4.7 動作確認済み）  
+利用者は Rust や CLI をインストールする必要はありません。
+
+### 1. アドオンをダウンロードして配置
+1. [GitHub Releases](https://github.com/amnz/PhunGD/releases) から **`phungd-godot-addon.zip`** をダウンロードします。
+2. 自分の Godot プロジェクトのルート（`res://`）に展開します。以下のように配置されれば完了です。
+   ```text
+   <your-godot-project>/
+   ├── addons/
+   │   └── phungd/
+   │       ├── plugin.cfg
+   │       ├── phungd.gdextension
+   │       ├── plugin.gd
+   │       └── bin/
+   │           ├── phungd_gdext.windows.x86_64.dll
+   │           ├── libphungd_gdext.linux.x86_64.so
+   │           └── libphungd_gdext.macos.universal.dylib
+   └── stubs/
+       └── phungd_stubs.php
+   ```
+
+> **ソースからローカルビルドする場合:**
+> `cargo build -p phungd-gdext --release` を実行し、生成されたバイナリ（Windows なら `target/release/phungd_gdext.dll`）を `addons/phungd/bin/phungd_gdext.windows.x86_64.dll` 等へコピーしてください。
+
+### 2. Godot エディタでプラグインを有効化
+1. Godot エディタでプロジェクトを開き、**`プロジェクト` → `プロジェクト設定` → `プラグイン`** タブを開きます。
+2. **`PhunGD`** にチェックを入れて有効化します。
+3. 有効化すると以下が利用可能になります：
+   - プロジェクト内の `.phun` ファイルの保存を自動検知して同階層に `.gd` を再生成（エラーは Godot の出力／エラーパネルへ表示）
+   - **`プロジェクト` → `ツール`** メニューへのコマンド追加：
+     - `PhunGD: Rebuild All (.phun -> .gd)`
+     - `PhunGD: Check All (.phun)`
+     - `PhunGD: Generate Godot Stubs`
+
+### 3. VSCode (Intelephense) で補完を有効化
+1. Godot エディタ上で **`プロジェクト` → `ツール` → `PhunGD: Generate Godot Stubs`** を 1 回実行します。
+   - `res://stubs/godot_stubs.php`（お使いの Godot バージョン完全一致の全クラススタブ）と `res://stubs/godot_api_types.json`（外部 API 自動型推論用キャッシュ）が生成されます。
+   - これら 2 ファイルは自動生成物のため、プロジェクトの `.gitignore` に追加して問題ありません。
+2. VSCode 拡張 **PHP Intelephense** をインストールし、プロジェクトの `.vscode/settings.json` に以下を追加します：
+   ```json
+   {
+     "files.associations": {
+       "*.phun": "php"
+     },
+     "intelephense.files.associations": [
+       "*.php",
+       "*.phtml",
+       "*.phun"
+     ],
+     "intelephense.environment.phpVersion": "8.4.0",
+     "intelephense.environment.includePaths": [
+       "stubs"
+     ]
+   }
+   ```
+
+*(※ Godot エディタを使わず CLI 単体や CI で利用したい場合は [CLI の使い方と VSCode セットアップ](#cli-の使い方と-vscode-セットアップ) を参照してください。)*
 
 ---
 
 ## 目次
 
-1. [記述時の絶対ルール（Quick Reference / LLM 向け要約）](#記述時の絶対ルールquick-reference--llm-向け要約)
-2. [基本構文（クラス・定数・プロパティ・メソッド）](#基本構文クラス定数プロパティメソッド)
-3. [型システムとローカル変数の静的型付け](#型システムとローカル変数の静的型付け)
-4. [Godot アノテーション（PHP Attributes）](#godot-アノテーションphp-attributes)
-5. [Enum と複数ファイル参照](#enum-と複数ファイル参照)
-6. [Interface（静的チェック + ゼロコスト型消去）](#interface静的チェック--ゼロコスト型消去)
-7. [モダン PHP 8.4〜8.6 構文（match / パイプ / PFA / Property Hooks）](#モダン-php-8486-構文match--パイプ--pfa--property-hooks)
-8. [コレクションと文字列操作（`collect` / `dict` / `str`）](#コレクションと文字列操作collect--dict--str)
-9. [Godot 固有機能のヘルパー関数](#godot-固有機能のヘルパー関数)
-10. [使用できない記法（禁止リスト & 書き換えガイド）](#使用できない記法禁止リスト--書き換えガイド)
-11. [CLI の使い方と VSCode セットアップ](#cli-の使い方と-vscode-セットアップ)
-12. [ディレクトリ構成](#ディレクトリ構成)
+1. [インストール（Godot 4 GDExtension プラグイン）](#インストールgodot-4-gdextension-プラグイン)
+2. [記述時の絶対ルール（Quick Reference / LLM 向け要約）](#記述時の絶対ルールquick-reference--llm-向け要約)
+3. [基本構文（クラス・定数・プロパティ・メソッド）](#基本構文クラス定数プロパティメソッド)
+4. [型システムとローカル変数の静的型付け](#型システムとローカル変数の静的型付け)
+5. [Godot アノテーション（PHP Attributes）](#godot-アノテーションphp-attributes)
+6. [Enum と複数ファイル参照](#enum-と複数ファイル参照)
+7. [Interface（静的チェック + ゼロコスト型消去）](#interface静的チェック--ゼロコスト型消去)
+8. [Trait（ゼロコスト Mixin 展開）](#traitゼロコスト-mixin-展開)
+9. [モダン PHP 8.4〜8.6 構文（match / パイプ / PFA / Property Hooks）](#モダン-php-8486-構文match--パイプ--pfa--property-hooks)
+10. [コレクションと文字列操作（`collect` / `dict` / `str`）](#コレクションと文字列操作collect--dict--str)
+11. [Godot 固有機能のヘルパー関数](#godot-固有機能のヘルパー関数)
+12. [使用できない記法（禁止リスト & 書き換えガイド）](#使用できない記法禁止リスト--書き換えガイド)
+13. [CLI の使い方と VSCode セットアップ](#cli-の使い方と-vscode-セットアップ)
+14. [ディレクトリ構成](#ディレクトリ構成)
 
 ---
 
@@ -671,7 +735,7 @@ PhunGD/
 ├── Cargo.toml                         # Rust Cargo Workspace
 ├── SPEC.md                            # 言語・トランスパイラ詳細仕様書
 ├── .github/workflows/
-│   ├── ci.yml                         # 3 OS 自動テスト & GDExtension ビルドチェック
+│   ├── ci.yml                         # Linux / Windows 自動テスト & GDExtension ビルドチェック
 │   └── release.yml                    # Windows / Linux / macOS Universal 自動ビルド & Addon zip 配布
 ├── .vscode/
 │   └── settings.json                  # *.phun の PHP 関連付け・Intelephense 設定
