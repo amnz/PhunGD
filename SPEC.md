@@ -1,21 +1,29 @@
-# PhunGD (v0.2 PHP-Strict MVP) トランスパイラ仕様書
+# PhunGD (v0.3 PHP-Strict MVP) トランスパイラ仕様書
 
 ## 概要
 **100%有効なPHP 8.6構文**で記述された Godot 4 専用スクリプト（`.phun`）を、完全互換の `.gd` (GDScript) へ変換するトランスパイラ。
 VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的解析をそのまま利用できるよう、PHP の構文エラーになる独自文法は一切導入しない。
 
 ## 基本設計方針
-- **ファイル先頭:** 標準の `<?php` を使用（VSCode の `files.associations` で `"*.phun": "php"` を設定して編集）。
-- **1ファイル = 1クラス:** `class Foo extends Bar` -> `class_name Foo` + `extends Bar`。`namespace` は非サポート。
+- **ファイル先頭:** 標準の `<?php` を使用（VSCode の `files.associations` および `intelephense.files.associations` で `*.phun` を PHP 扱いとして編集）。
+- **1ファイル = 1クラス（または 1 Enum）:**
+  - `class Foo extends Bar` -> `class_name Foo` + `extends Bar`
+  - `enum Foo: int` -> `class_name Foo` + `extends RefCounted` + `enum Type { ... }` + 定数エイリアス
+  - `namespace` は非サポート。
 - **実行基盤:** 100% GDScript VM 上で実行（独自ランタイム不要）。
-- **切り捨てるPHPの負債:** 例外（`try/catch/throw`）、参照渡し（`&$var`）、`yield`、緩い比較（`==` / `!=`）、可変変数（`$$var`）、`eval`、マジックメソッド（`__call` 等）、`array_*` 組み込み関数群。
+- **切り捨てるPHPの負債（トランスパイルエラーとして禁止）:**
+  - 例外（`try/catch/throw`）、参照渡し（`&$var`）、`yield`、緩い比較（`==` / `!=`）、可変変数（`$$var`）、`eval`、マジックメソッド（`__call` 等）
+  - `array_*` / `count` / `in_array` / `sort` 等の配列グローバル関数群（`GDArray` / `GDDictionary` メソッドを使用）
+  - `str_*` / `strlen` / `substr` / `strpos` / `trim` / `explode` / `implode` 等の文字列グローバル関数群（`str($x)->...` を使用）
+  - ※ 例外として `sprintf()` と `intdiv()` はネイティブ演算へ直接展開するためサポートを維持。
 
 ---
 
 ## 変換マッピング
 
-### 1. クラス・メンバー・可視性
+### 1. クラス・Enum・メンバー・可視性
 - `class Name extends Parent { ... }` -> `class_name Name\nextends Parent`
+- `public function __construct(...)` -> `func _init(...)`
 - `public const string NAME = "val";` -> `const NAME: String = "val"`
 - `public int $hp = 100;` -> `var hp: int = 100`
 - **可視性 (`private`, `protected`, `public private(set)`):**
@@ -23,19 +31,35 @@ VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的�
 - **Property Hooks (PHP 8.4+):**
   - `public int $hp = 100 { get => ...; set => ...; }` -> GDScript の `get:` / `set(value):` 構文へ変換。
 - **親メソッド呼び出し:** `parent::_ready()` -> `super._ready()`
+- **Enum とクロスファイル参照 (PHP 8.1+):**
+  - Pure Enum / `int` Backed Enum（`enum DamageElement: int`）:
+    - `class_name DamageElement` + `extends RefCounted` + `enum Type { ... }` + `const Fire := Type.Fire` エイリアスを生成。
+    - 別ファイルからのアクセスは `DamageElement::Fire` -> `DamageElement.Fire`。
+    - プロジェクト内の `.phun` 群を事前スキャン（`SymbolTable`）し、別ファイルでの型注釈 `DamageElement $elem` を `elem: DamageElement.Type` へ自動解決する（`@export` でのインスペクタードロップダウン対応）。
+  - `string` Backed Enum（`enum StatusKey: string`）:
+    - `const Burn: String = "burn"` として展開し、型注釈は `String` へ解決する。
 
-### 2. 型システムとジェネリクス（PHPDoc連携）
-PHPの予約語（`array` 等）との衝突を避け、Godotコレクション用のスタブクラス `GDArray` / `GDDictionary` を使用する。ジェネリクスは PHPDoc から読み取る。
+### 2. 型システム・ジェネリクス・ローカル変数の静的型付け
+PHPの予約語（`array`, `object` 等）との衝突を避け、Godot 用のスタブクラス `GDObject` / `GDArray` / `GDDictionary` / `GDString` を使用する。ジェネリクスは PHPDoc から読み取る。
 
 - **基本型:**
   - `int`, `float`, `bool`, `void` -> そのまま
-  - `string` -> `String`
+  - `string`, `GDString` -> `String`
+  - `callable` -> `Callable`
   - `mixed` -> 型注釈なし（Variant）
+  - `GDObject` -> `Object`
   - `GDArray` -> `Array`、`GDDictionary` -> `Dictionary`
+  - `GDDictionary|array` / `GDArray|array` -> `Dictionary` / `Array`（PHP のプロパティデフォルト値で配列リテラルを許容するための正規化）
+  - Nullable `?T` -> クラス型は `T`、プリミティブ型は Variant（GDScript のプリミティブは `null` 非許容のため）
 - **ジェネリクス（PHPDocから展開）:**
   - `/** @var GDArray<int> */ public GDArray $scores;` -> `var scores: Array[int]`
   - `/** @var GDDictionary<string, int> */ public GDDictionary $map;` -> `var map: Dictionary[String, int]`
   - `@param` / `@return` の型引数も同様に引数・戻り値の型注釈へ展開。
+  - ※ Godot 4 で非サポートのネスト型・`mixed` を含むジェネリクス、および untyped な辞書アクセス等から初期化するローカル変数については安全に untyped `Array` / `Dictionary` へフォールバックする（元のジェネリクス型は空リテラル `[]` -> `{}` 判定等の期待型コンテキストとして保持）。
+- **ローカル変数の静的型付けルール:**
+  1. **明示的 `@var` 最優先:** 外部 Godot API 呼び出し等に対して `/** @var ?FileAccess $file */` や `/** @var string $text */` のように `@var` を付与すれば Variant を使わず静的型（`var file: FileAccess = ...`）を出力する。
+  2. **静的型推論による自動付与:** リテラル、キャスト、比較/論理・算術演算、三項演算子、`sprintf` / `intdiv`、自クラスの型付きメソッド・定数・プロパティ、`GDArray` / `GDDictionary` / `GDString` メソッド、Enum ケース、`Callable` 等、トランスパイラが型を確定できる式は `@var` なしでも自動で `: Type` を出力する。
+  3. **Variant フォールバック:** 外部 API の戻り値や辞書インデックス等で型が確定せず `@var` もない場合、または明示的に `/** @var mixed $x */` と書いた場合は `var x = ...`（Variant）を出力する。
 
 ### 3. アトリビュート（Godotアノテーション・特殊宣言）
 PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
@@ -48,24 +72,26 @@ PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
   - ※ PHP の `const` に直接関数呼び出しは書けないため、Attribute で `const CELL_SCENE: PackedScene = preload("res://scenes/cell.tscn")` へ展開する。
 
 ### 4. 変数・演算子・式
-- `$this->foo` -> `self.foo`（または `foo`）
-- `$var` -> `var`（`$` を除去）
+- `$this->foo` -> `self.foo`
+- `self::FOO` / `self::bar()` -> `FOO` / `bar()`
+- `$var` -> `var`（`$` を除去。ローカル変数の初回代入時に自動で `var` 宣言を付与）
 - `->` -> `.`、`::` -> `.`
-- `===` / `!==` -> `==` / `!=`
+- `===` / `!==` -> `==` / `!=`（`==` / `!=` はエラー）
 - `&&` / `||` / `!` -> `and` / `or` / `not`
 - キャスト: `(int) $x`, `(float) $x`, `(bool) $x`, `(string) $x` -> `int(x)`, `float(x)`, `bool(x)`, `str(x)`
 - 三項演算子: `$c ? $a : $b` -> `a if c else b`
 - Null合体演算子:
   - `$dict[$k] ?? $def` -> `dict.get(k, def)`
-  - `$x ?? $def` -> `x if x != null else def`
+  - `$x ?? $def` -> `(x if x != null else def)`（複雑式は IIFE で 1 回評価）
 - 配列・辞書リテラル:
   - `[1, 2, 3]` -> `[1, 2, 3]`
   - `['a' => 1]` -> `{"a": 1}`
-  - 空リテラル `[]` は左辺・戻り値の型が `GDDictionary` なら `{}`、それ以外は `[]`。
+  - 空リテラル `[]` は期待型（左辺・戻り値・親辞書の値型）が `GDDictionary` なら `{}`、それ以外は `[]`。
 - `sprintf(fmt, a, b)` -> `fmt % [a, b]`
+- `intdiv(a, b)` -> 整数除算（`int(a) / int(b)`、既に `int` キャストや整数リテラルなら冗長な `int()` を省略）
 
-### 5. Godot専用ヘルパー関数（記号衝突の回避）
-PHPの構文と衝突する Godot 固有機能は組み込み関数として記述し、トランスパイル時にネイティブ構文へ展開する。
+### 5. Godot専用ヘルパー関数（ゼロコスト記述補助・記号衝突回避）
+PHPの構文・型システムと衝突する Godot 固有機能は組み込み関数として記述し、トランスパイル時にネイティブ構文へ展開する。
 
 - `await($expr)` -> `await expr`
 - `node('Sprite2D')` -> `$Sprite2D`
@@ -73,44 +99,65 @@ PHPの構文と衝突する Godot 固有機能は組み込み関数として記�
 - `sname('ui_accept')` -> `&"ui_accept"`
 - `npath('Player/Sprite')` -> `^"Player/Sprite"`
 - `preload('res://...')` -> `preload("res://...")`（式の中で使用する場合）
-- `collect([1, 2, 3])` -> `[1, 2, 3]`（リテラルに直接メソッドチェーンを繋ぐためのゼロコスト記述補助）
+- `collect([1, 2, 3])` / `collect()` -> `[1, 2, 3]` / `[]`（`GDArray` としてメソッドチェーンを繋ぐゼロコスト補助）
+- `dict(['a' => 1])` / `dict()` -> `{"a": 1}` / `{}`（`GDDictionary` として扱うゼロコスト補助）
+- `str($x)` -> `GDString` として Godot 標準 `snake_case` 文字列メソッドをチェーンするためのゼロコスト補助
+  - `$x` の型が `string` / `GDString` と確定している場合は `str()` を省略して直接展開（例: `str($date_key)->split('-')` -> `date_key.split("-")`）
+  - `$x` が `mixed` / 非文字列の場合は `str()` キャストを自動維持（例: `str($k)->begins_with($prefix)` -> `str(k).begins_with(prefix)`）
 
 ### 6. 関数型構文（PHP 8.6 コア機能）
 - **アロー関数:** `fn($x) => expr` -> `func(x): return expr`
+- **クロージャー変数の呼び出し:** `$fn($a, $b)` -> `fn.call(a, b)`（GDScript の `Callable` 仕様に合わせて自動変換）
 - **First-class Callable:** `$this->onHit(...)` -> `self.onHit`
 - **部分関数適用 (PFA):**
-  - `foo($a, ?)` -> `func(__p0): return foo(a, __p0)`
-  - 複数の `?` は `__p0, __p1, ...` へ順番に展開。プレースホルダー以外の引数は生成時に一時変数へ束縛し、PHP 8.6 と同じ即時評価セマンティクスを再現する。
+  - `foo($a, ?)` -> `(func(__p0): return foo(a, __p0))`
+  - クロージャー変数への PFA: `$scale(?, $rate, $flat)` -> `(func(__p0): return scale.call(__p0, rate, flat))`
+  - 複数の `?` は `__p0, __p1, ...` へ順番に展開。プレースホルダー以外の非自明な引数式は生成時に一時変数 `__c0, ...` へ束縛し、PHP 8.6 と同じ即時評価セマンティクスを再現する。
 - **パイプ演算子 (`|>`):**
-  - `$x |> f(?) |> g(?, 10)` -> 中間変数またはネスト呼び出し `g(f(x), 10)` へ展開。
+  - `$x |> f(?) |> g(?, 10)` -> プレースホルダーへ直接埋め込んだネスト呼び出し `g(f(x), 10)` へ展開（クロージャー変数なら `.call(...)` へ展開）。
 
-### 7. ゼロコストCollectionメソッド（`GDArray` / `GDDictionary`）
-PHP標準の `array_*` 関数群は廃止し、Laravel Collection / Kotlin 風のメソッドチェーンに統一する。実行時のラッパー生成は行わず、トランスパイル時に GDScript の配列メソッドへ直接展開する。
+### 7. ゼロコスト Collection / String メソッド（すべて `snake_case` 統一）
+PHP 標準の `array_*` / `str_*` 関数群は廃止し、Godot 標準の `snake_case` メソッドチェーンに統一する。実行時のラッパー生成は行わず、トランスパイル時に GDScript のネイティブメソッドへ直接展開する。
 
-- **GDScript標準メソッドへ直接展開:**
+- **GDScript 標準メソッドへ直接展開 (`GDArray` / `GDDictionary`):**
   - `->filter($fn)`, `->map($fn)`, `->any($fn)`, `->all($fn)`, `->reduce($fn, $init)`
-  - `->is_empty()`, `->size()`, `->keys()`, `->values()`, `->has($k)`, `->append($v)`, `->pop_front()`
-- **インライン展開（または静的ヘルパー `GDPHP` 呼び出し）:**
-  - `->sum()` -> `reduce(func(a, b): return a + b, 0.0)`
+  - `->is_empty()`, `->size()`, `->keys()`, `->values()`, `->has($k)`, `->append($v)`, `->pop_front()`, `->pop_back()`
+- **ゼロコスト展開 Collection 補助メソッド:**
+  - `->sum()` -> `float(arr.reduce(func(__acc, __x): return __acc + float(__x), 0.0))`
   - `->avg()` -> 空なら `-1.0`、それ以外は `sum / float(size)`
   - `->count($fn)` -> `filter(fn).size()`（引数なしは `size()`）
-  - `->each($fn)` -> `for __item in ...: fn.call(__item)`
-  - `->pluck('key')` -> `map(func(x): return x.get("key"))`
-  - `->first($fn, $default)` -> 最初に条件を満たす要素を返すヘルパーへ展開
+  - `->each($fn)` -> 文位置では `for __item in ...: fn.call(__item)`
+  - `->pluck('key')` -> `map(func(__x): return __x.get("key"))`
+  - `->first($fn, $default)` -> 最初に条件を満たす要素を返す IIFE へ展開
+- **GDScript 標準 String メソッドへ直接展開 (`str($x)->...` / `GDString`):**
+  - `->begins_with($s)`, `->ends_with($s)`, `->contains($s)`, `->split($delim)`, `->strip_edges()`, `->length()`, `->is_empty()`, `->to_lower()`, `->to_upper()`, `->replace($a, $b)`, `->substr($from, $len)`, `->find($s)` 等
 
 ### 8. 制御構文
 - **`match ($x) { ... }`:**
-  - 値マッチは GDScript の `match` 文（式として使う場合は即時実行ラムダまたは一時変数への代入）へ変換。
+  - 値マッチは GDScript の `match` 文（式として使う場合は IIFE）へ変換。複数条件 `A, B => v` は `A, B:` へ展開。
   - `match (true) { cond1 => v1, default => v2 }` は `if / elif / else` チェーンへ変換。
+  - **網羅的 `match` の自動フォールバック:** GDScript の `match` は Enum 網羅性解析を行わないため、`default` を省略した `return match` には自動的に `_:\n\tpush_error("Unhandled match case")\n\treturn <default>` を補完する。
 - **`foreach`:**
-  - `foreach ($arr as $v)` -> `for v in arr:`
+  - `foreach ($arr as $v)` -> `for v in arr:`（同型リテラル配列の場合は `for v: Type in [...]`）
   - `foreach ($dict as $k => $v)` -> `for k in dict:\n\tvar v = dict[k]`
+- **`for`:**
+  - `for ($i = $start; $i < $end; $i++)`（および `<=` / `+= 1`） -> `for i in range(start, end):`
+  - 一般の `for` 文は `init` + `while` ループへ展開。
 
 ---
 
 ## IDEサポート（スタブファイル構成）
-トランスパイラと併せて、VSCode / PHPStan 用のスタブファイル（`gdphp_stubs.php`）をプロジェクト内に配置する（実行時は読み込まれない）。
-- `GDArray<T>` / `GDDictionary<K, V>` の `@template` 付きクラス定義
-- `await()`, `node()`, `unique_node()`, `sname()`, `npath()`, `preload()`, `collect()` の関数定義
-- `#[Tool]`, `#[Export]`, `#[OnReady]`, `#[Signal]`, `#[Preload]` の Attribute クラス定義
-- Godot エンジンAPI（`RefCounted`, `Node`, `FileAccess`, `JSON`, `Time` 等）の型スタブ
+トランスパイラと併せて、VSCode / PHPStan 用のスタブファイル（`stubs/phungd_stubs.php`）と `.vscode/settings.json` をプロジェクト内に配置する（実行時は読み込まれない）。
+- `GDObject`, `GDArray<T>`, `GDDictionary<K, V>`, `PackedStringArray`, `GDString` のクラス定義
+- `await()`, `node()`, `unique_node()`, `sname()`, `npath()`, `preload()`, `collect()`, `dict()`, `str()` の関数定義
+- `#[Tool]`, `#[Export]`, `#[ExportRange]`, `#[OnReady]`, `#[Signal]`, `#[Preload]` の Attribute クラス定義
+- Godot エンジンAPI（`RefCounted`, `Resource`, `PackedScene`, `Node`, `Label`, `FileAccess`, `JSON`, `Time` 等）および `typeof()` / `TYPE_*` 定数の型スタブ
+
+---
+
+## 実装アーキテクチャ（GDExtension 流用前提）
+最終的に Godot 4 の GDExtension（`godot-rust/gdext`）へそのまま組み込めるよう、Rust の Cargo Workspace 構成でトランスパイラ本体を分離する。
+
+- `crates/phungd-core`: 外部依存ゼロの純粋 Rust トランスパイラライブラリ（`parse`, `transpile`, `transpile_with_symbols`, `SymbolTable`）
+- `crates/phungd-cli`: CLI バイナリ（`phungd` — 単一ファイル・ディレクトリ一括変換、クロスファイル Enum 自動解決）
+- `crates/phungd-gdext` *(将来)*: `phungd-core` をそのままリンクする Godot 4 GDExtension クレート
