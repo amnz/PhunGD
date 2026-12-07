@@ -29,6 +29,7 @@ pub enum TokenKind {
 
     // Keywords
     Class,
+    Trait,
     Interface,
     Implements,
     InstanceOf,

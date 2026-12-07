@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TypeExpr, Visibility};
+use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TraitDecl, TypeExpr, Visibility};
 use crate::error::TranspileError;
 use crate::parse;
 
@@ -33,7 +33,7 @@ pub struct MemberAccessInfo {
     pub is_property: bool,
 }
 
-/// Cross-file symbol table holding top-level declarations (enums, interfaces, classes, visibility).
+/// Cross-file symbol table holding top-level declarations (enums, interfaces, traits, classes, visibility).
 ///
 /// Designed to be populated across a project directory (CLI) or cached per-project
 /// inside a Godot 4 GDExtension.
@@ -41,7 +41,9 @@ pub struct MemberAccessInfo {
 pub struct SymbolTable {
     pub enums: HashMap<String, EnumKind>,
     pub interfaces: HashMap<String, InterfaceInfo>,
+    pub traits: HashMap<String, TraitDecl>,
     pub class_parents: HashMap<String, String>,
+    pub class_traits: HashMap<String, Vec<String>>,
     pub class_methods: HashMap<(String, String), TypeExpr>,
     pub class_props: HashMap<(String, String), TypeExpr>,
     pub class_members: HashMap<(String, String), MemberAccessInfo>,
@@ -64,6 +66,10 @@ impl SymbolTable {
         self.interfaces.contains_key(name)
     }
 
+    pub fn get_trait(&self, name: &str) -> Option<&TraitDecl> {
+        self.traits.get(name)
+    }
+
     pub fn is_subclass_of(&self, child: &str, ancestor: &str) -> bool {
         if child == ancestor {
             return true;
@@ -83,19 +89,91 @@ impl SymbolTable {
     }
 
     pub fn lookup_member_access(&self, class: &str, member: &str) -> Option<MemberAccessInfo> {
-        let mut cur = class;
-        let mut seen = HashSet::new();
-        loop {
-            if let Some(info) = self.class_members.get(&(cur.to_string(), member.to_string())) {
-                return Some(*info);
+        let mut visited = HashSet::new();
+        self.lookup_member_access_rec(class, member, &mut visited)
+    }
+
+    fn lookup_member_access_rec(
+        &self,
+        owner: &str,
+        member: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<MemberAccessInfo> {
+        if !visited.insert(owner.to_string()) {
+            return None;
+        }
+        if let Some(info) = self.class_members.get(&(owner.to_string(), member.to_string())) {
+            return Some(*info);
+        }
+        if let Some(used_traits) = self.class_traits.get(owner) {
+            for t in used_traits {
+                if let Some(info) = self.lookup_member_access_rec(t, member, visited) {
+                    return Some(info);
+                }
             }
-            if !seen.insert(cur) {
-                break;
+        }
+        if let Some(parent) = self.class_parents.get(owner) {
+            return self.lookup_member_access_rec(parent, member, visited);
+        }
+        None
+    }
+
+    pub fn lookup_method_return(&self, class: &str, method: &str) -> Option<TypeExpr> {
+        let mut visited = HashSet::new();
+        self.lookup_method_return_rec(class, method, &mut visited)
+    }
+
+    fn lookup_method_return_rec(
+        &self,
+        owner: &str,
+        method: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<TypeExpr> {
+        if !visited.insert(owner.to_string()) {
+            return None;
+        }
+        if let Some(ty) = self.class_methods.get(&(owner.to_string(), method.to_string())) {
+            return Some(ty.clone());
+        }
+        if let Some(used_traits) = self.class_traits.get(owner) {
+            for t in used_traits {
+                if let Some(ty) = self.lookup_method_return_rec(t, method, visited) {
+                    return Some(ty);
+                }
             }
-            let Some(parent) = self.class_parents.get(cur) else {
-                break;
-            };
-            cur = parent.as_str();
+        }
+        if let Some(parent) = self.class_parents.get(owner) {
+            return self.lookup_method_return_rec(parent, method, visited);
+        }
+        None
+    }
+
+    pub fn lookup_prop_type(&self, class: &str, prop: &str) -> Option<TypeExpr> {
+        let mut visited = HashSet::new();
+        self.lookup_prop_type_rec(class, prop, &mut visited)
+    }
+
+    fn lookup_prop_type_rec(
+        &self,
+        owner: &str,
+        prop: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<TypeExpr> {
+        if !visited.insert(owner.to_string()) {
+            return None;
+        }
+        if let Some(ty) = self.class_props.get(&(owner.to_string(), prop.to_string())) {
+            return Some(ty.clone());
+        }
+        if let Some(used_traits) = self.class_traits.get(owner) {
+            for t in used_traits {
+                if let Some(ty) = self.lookup_prop_type_rec(t, prop, visited) {
+                    return Some(ty);
+                }
+            }
+        }
+        if let Some(parent) = self.class_parents.get(owner) {
+            return self.lookup_prop_type_rec(parent, prop, visited);
         }
         None
     }
@@ -187,79 +265,94 @@ impl SymbolTable {
                     },
                 );
             }
+            FileItem::Trait(t) => {
+                self.traits.insert(t.name.clone(), t.clone());
+                self.register_members(&t.name, &t.members);
+            }
             FileItem::Class(c) => {
                 if let Some(parent) = &c.parent {
                     self.class_parents.insert(c.name.clone(), parent.clone());
                 }
-                for member in &c.members {
-                    match member {
-                        ClassMember::Const(cn) => {
-                            self.class_members.insert(
-                                (c.name.clone(), cn.name.clone()),
-                                MemberAccessInfo {
-                                    visibility: cn.visibility,
-                                    set_visibility: None,
-                                    is_readonly: true,
-                                    is_property: false,
-                                },
-                            );
-                        }
-                        ClassMember::Property(p) => {
-                            let ty = p
-                                .doc
-                                .as_ref()
-                                .and_then(|d| d.find_var(&p.name).cloned())
-                                .or_else(|| p.ty.clone());
-                            if let Some(t) = ty {
-                                self.class_props.insert((c.name.clone(), p.name.clone()), t);
-                            }
-                            self.class_members.insert(
-                                (c.name.clone(), p.name.clone()),
-                                MemberAccessInfo {
-                                    visibility: p.visibility,
-                                    set_visibility: p.set_visibility,
-                                    is_readonly: p.is_readonly,
-                                    is_property: true,
-                                },
-                            );
-                        }
-                        ClassMember::Method(m) => {
-                            let ret = m
-                                .doc
-                                .as_ref()
-                                .and_then(|d| d.return_type.clone())
-                                .or_else(|| m.return_type.clone());
-                            if let Some(t) = ret {
-                                self.class_methods.insert((c.name.clone(), m.name.clone()), t);
-                            }
-                            self.class_members.insert(
-                                (c.name.clone(), m.name.clone()),
-                                MemberAccessInfo {
-                                    visibility: m.visibility,
-                                    set_visibility: None,
-                                    is_readonly: false,
-                                    is_property: false,
-                                },
-                            );
-                            // Constructor property promotion registers promoted properties too
-                            if m.name == "__construct" {
-                                for p in &m.params {
-                                    if let Some(vis) = p.visibility {
-                                        if let Some(t) = &p.ty {
-                                            self.class_props
-                                                .insert((c.name.clone(), p.name.clone()), t.clone());
-                                        }
-                                        self.class_members.insert(
-                                            (c.name.clone(), p.name.clone()),
-                                            MemberAccessInfo {
-                                                visibility: vis,
-                                                set_visibility: p.set_visibility,
-                                                is_readonly: p.is_readonly,
-                                                is_property: true,
-                                            },
-                                        );
-                                    }
+                self.register_members(&c.name, &c.members);
+            }
+        }
+    }
+
+    fn register_members(&mut self, owner_name: &str, members: &[ClassMember]) {
+        for member in members {
+            match member {
+                ClassMember::TraitUse(tu) => {
+                    self.class_traits
+                        .entry(owner_name.to_string())
+                        .or_default()
+                        .extend(tu.traits.iter().cloned());
+                }
+                ClassMember::Const(cn) => {
+                    self.class_members.insert(
+                        (owner_name.to_string(), cn.name.clone()),
+                        MemberAccessInfo {
+                            visibility: cn.visibility,
+                            set_visibility: None,
+                            is_readonly: true,
+                            is_property: false,
+                        },
+                    );
+                }
+                ClassMember::Property(p) => {
+                    let ty = p
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.find_var(&p.name).cloned())
+                        .or_else(|| p.ty.clone());
+                    if let Some(t) = ty {
+                        self.class_props
+                            .insert((owner_name.to_string(), p.name.clone()), t);
+                    }
+                    self.class_members.insert(
+                        (owner_name.to_string(), p.name.clone()),
+                        MemberAccessInfo {
+                            visibility: p.visibility,
+                            set_visibility: p.set_visibility,
+                            is_readonly: p.is_readonly,
+                            is_property: true,
+                        },
+                    );
+                }
+                ClassMember::Method(m) => {
+                    let ret = m
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.return_type.clone())
+                        .or_else(|| m.return_type.clone());
+                    if let Some(t) = ret {
+                        self.class_methods
+                            .insert((owner_name.to_string(), m.name.clone()), t);
+                    }
+                    self.class_members.insert(
+                        (owner_name.to_string(), m.name.clone()),
+                        MemberAccessInfo {
+                            visibility: m.visibility,
+                            set_visibility: None,
+                            is_readonly: false,
+                            is_property: false,
+                        },
+                    );
+                    if m.name == "__construct" {
+                        for p in &m.params {
+                            if let Some(vis) = p.visibility {
+                                if let Some(t) = &p.ty {
+                                    self.class_props
+                                        .insert((owner_name.to_string(), p.name.clone()), t.clone());
                                 }
+                                self.class_members.insert(
+                                    (owner_name.to_string(), p.name.clone()),
+                                    MemberAccessInfo {
+                                        visibility: vis,
+                                        set_visibility: p.set_visibility,
+                                        is_readonly: p.is_readonly,
+                                        is_property: true,
+                                    },
+                                );
                             }
                         }
                     }

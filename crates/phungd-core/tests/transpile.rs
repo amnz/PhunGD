@@ -210,23 +210,32 @@ class StrDemo extends RefCounted
 fn transpiles_interfaces_with_type_erasure_and_static_checks() {
     let elem_src = include_str!("../../../scripts/damage_element.phun");
     let iface_src = include_str!("../../../scripts/damageable.phun");
+    let trait_src = include_str!("../../../scripts/has_health.phun");
     let dummy_src = include_str!("../../../scripts/training_dummy.phun");
     let combat_src = include_str!("../../../scripts/combat_resolver.phun");
 
     let mut symbols = SymbolTable::new();
     symbols.register_source(elem_src).unwrap();
     symbols.register_source(iface_src).unwrap();
+    symbols.register_source(trait_src).unwrap();
     symbols.register_source(dummy_src).unwrap();
     symbols.register_source(combat_src).unwrap();
 
-    // Interface itself is erased to empty output (zero runtime cost)
+    // Interface and Trait themselves are erased to empty output (zero runtime cost)
     let iface_gd = transpile_with_symbols(iface_src, &symbols).expect("interface should transpile");
     assert!(iface_gd.is_empty());
+    let trait_gd = transpile_with_symbols(trait_src, &symbols).expect("trait should transpile");
+    assert!(trait_gd.is_empty());
 
-    // Implementing class strips `implements` and compiles cleanly
+    // Implementing class inlines `HasHealth` trait, satisfies `Damageable`, and strips `implements`
     let dummy_gd = transpile_with_symbols(dummy_src, &symbols).expect("dummy should transpile");
     assert!(dummy_gd.starts_with("class_name TrainingDummy\nextends RefCounted\n"));
     assert!(!dummy_gd.contains("implements"));
+    assert!(dummy_gd.contains("@export\nvar max_hp: float = 100.0"));
+    assert!(dummy_gd.contains("var hp: float = 100.0"));
+    assert!(dummy_gd.contains("signal hp_changed(current: float, max: float)"));
+    assert!(dummy_gd.contains("func heal(amount: float) -> void:"));
+    assert!(dummy_gd.contains("func is_alive() -> bool:"));
 
     // Consumer erases `Damageable` param to `Object`, infers return type, and expands `instanceof`
     let combat_gd = transpile_with_symbols(combat_src, &symbols).expect("combat should transpile");
@@ -462,6 +471,69 @@ class Outsider extends RefCounted
     assert!(transpile_with_symbols(outsider_call_private, &symbols).is_err());
     assert!(transpile_with_symbols(outsider_read_protected, &symbols).is_err());
     assert!(transpile_with_symbols(outsider_write_readonly, &symbols).is_err());
+}
+
+#[test]
+fn transpiles_traits_nested_override_and_conflict_detection() {
+    let base_trait = r#"<?php
+trait Timestamped
+{
+    public int $created_at = 0;
+    public function touch(int $now): void { $this->created_at = $now; }
+}
+"#;
+    let composed_trait = r#"<?php
+trait Auditable
+{
+    use Timestamped;
+    public function describe(): string { return "auditable"; }
+}
+"#;
+    let conflicting_trait = r#"<?php
+trait Printable
+{
+    public function describe(): string { return "printable"; }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(base_trait).unwrap();
+    symbols.register_source(composed_trait).unwrap();
+    symbols.register_source(conflicting_trait).unwrap();
+
+    // Nested trait + class overriding a method resolves cleanly
+    let ok_class = r#"<?php
+class Record extends RefCounted
+{
+    use Auditable, Printable;
+
+    public function describe(): string
+    {
+        return "custom";
+    }
+}
+"#;
+    let gd = transpile_with_symbols(ok_class, &symbols).expect("class override resolves collision");
+    assert!(gd.contains("var created_at: int = 0"));
+    assert!(gd.contains("func touch(now: int) -> void:"));
+    assert!(gd.contains("return \"custom\""));
+    assert!(!gd.contains("return \"auditable\""));
+    assert!(!gd.contains("return \"printable\""));
+
+    // Unresolved collision between two traits must error
+    let conflict_class = r#"<?php
+class BadRecord extends RefCounted
+{
+    use Auditable, Printable;
+}
+"#;
+    let err = transpile_with_symbols(conflict_class, &symbols).unwrap_err();
+    assert!(err.message.contains("describe"));
+
+    // Missing trait must error
+    let missing_class = "<?php class X extends RefCounted { use NonExistentTrait; }";
+    let err2 = transpile_with_symbols(missing_class, &symbols).unwrap_err();
+    assert!(err2.message.contains("NonExistentTrait"));
 }
 
 #[test]

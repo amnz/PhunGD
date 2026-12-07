@@ -10,6 +10,14 @@ impl File {
     pub fn is_interface(&self) -> bool {
         matches!(self.item, FileItem::Interface(_))
     }
+
+    pub fn is_trait(&self) -> bool {
+        matches!(self.item, FileItem::Trait(_))
+    }
+
+    pub fn is_erased(&self) -> bool {
+        matches!(self.item, FileItem::Interface(_) | FileItem::Trait(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +25,22 @@ pub enum FileItem {
     Class(ClassDecl),
     Enum(EnumDecl),
     Interface(InterfaceDecl),
+    Trait(TraitDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub attributes: Vec<Attribute>,
+    pub doc: Option<PhpDoc>,
+    pub name: String,
+    pub members: Vec<ClassMember>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitUseDecl {
+    pub traits: Vec<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +117,7 @@ pub enum ClassMember {
     Const(ConstDecl),
     Property(PropertyDecl),
     Method(MethodDecl),
+    TraitUse(TraitUseDecl),
 }
 
 #[derive(Debug, Clone, PartialEq)]

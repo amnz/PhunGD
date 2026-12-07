@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::error::TranspileError;
+use crate::error::{Span, TranspileError};
 use crate::symbols::{EnumKind, SymbolTable};
 
 pub struct Codegen {
@@ -40,20 +40,237 @@ impl Codegen {
         match &file.item {
             FileItem::Class(class) => {
                 self.current_class = Some(class.name.clone());
-                self.validate_implements(class)?;
-                self.collect_class_signatures(class);
-                self.emit_class(class)?;
+                let expanded = self.expand_class_traits(class)?;
+                self.validate_implements(&expanded)?;
+                self.collect_class_signatures(&expanded);
+                self.emit_class(&expanded)?;
             }
             FileItem::Enum(enum_decl) => {
                 self.current_class = Some(enum_decl.name.clone());
                 self.emit_enum(enum_decl)?;
             }
-            FileItem::Interface(_) => {
-                // Interfaces are compile-time contracts erased to zero runtime cost.
+            FileItem::Interface(_) | FileItem::Trait(_) => {
+                // Interfaces and Traits are compile-time constructs erased/inlined with zero runtime cost.
                 return Ok(String::new());
             }
         }
         Ok(self.out)
+    }
+
+    /// Expand all `use TraitName;` declarations into inline class members (zero-cost mixin).
+    fn expand_class_traits(&self, class: &ClassDecl) -> Result<ClassDecl, TranspileError> {
+        let has_trait_use = class
+            .members
+            .iter()
+            .any(|m| matches!(m, ClassMember::TraitUse(_)));
+        if !has_trait_use {
+            return Ok(class.clone());
+        }
+
+        // Collect names defined directly on the class so class members override trait members
+        let mut own_consts: HashSet<String> = HashSet::new();
+        let mut own_props: HashSet<String> = HashSet::new();
+        let mut own_methods: HashSet<String> = HashSet::new();
+
+        for m in &class.members {
+            match m {
+                ClassMember::Const(c) => {
+                    own_consts.insert(c.name.clone());
+                }
+                ClassMember::Property(p) => {
+                    own_props.insert(p.name.clone());
+                }
+                ClassMember::Method(md) => {
+                    own_methods.insert(md.name.clone());
+                    if md.name == "__construct" {
+                        for p in &md.params {
+                            if p.visibility.is_some() {
+                                own_props.insert(p.name.clone());
+                            }
+                        }
+                    }
+                }
+                ClassMember::TraitUse(_) => {}
+            }
+        }
+
+        let mut trait_consts: Vec<ClassMember> = Vec::new();
+        let mut trait_props: Vec<ClassMember> = Vec::new();
+        let mut trait_signals: Vec<ClassMember> = Vec::new();
+        let mut trait_methods: Vec<ClassMember> = Vec::new();
+
+        let mut seen_trait_consts: HashMap<String, String> = HashMap::new();
+        let mut seen_trait_props: HashMap<String, String> = HashMap::new();
+        let mut seen_trait_methods: HashMap<String, String> = HashMap::new();
+        let mut included_traits: HashSet<String> = HashSet::new();
+
+        for m in &class.members {
+            if let ClassMember::TraitUse(tu) = m {
+                for tname in &tu.traits {
+                    let mut stack = Vec::new();
+                    self.collect_trait_members(
+                        tname,
+                        tu.span,
+                        &mut stack,
+                        &mut included_traits,
+                        &own_consts,
+                        &own_props,
+                        &own_methods,
+                        &mut seen_trait_consts,
+                        &mut seen_trait_props,
+                        &mut seen_trait_methods,
+                        &mut trait_consts,
+                        &mut trait_props,
+                        &mut trait_signals,
+                        &mut trait_methods,
+                    )?;
+                }
+            }
+        }
+
+        // Assemble final member list cleanly ordered: consts -> properties -> signals -> methods
+        let mut final_consts = trait_consts;
+        let mut final_props = trait_props;
+        let mut final_signals = trait_signals;
+        let mut final_methods = trait_methods;
+
+        for m in &class.members {
+            match m {
+                ClassMember::Const(_) => final_consts.push(m.clone()),
+                ClassMember::Property(_) => final_props.push(m.clone()),
+                ClassMember::Method(md) if is_signal_method(md) => final_signals.push(m.clone()),
+                ClassMember::Method(_) => final_methods.push(m.clone()),
+                ClassMember::TraitUse(_) => {}
+            }
+        }
+
+        let mut members = Vec::with_capacity(
+            final_consts.len() + final_props.len() + final_signals.len() + final_methods.len(),
+        );
+        members.extend(final_consts);
+        members.extend(final_props);
+        members.extend(final_signals);
+        members.extend(final_methods);
+
+        let mut expanded = class.clone();
+        expanded.members = members;
+        Ok(expanded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_trait_members(
+        &self,
+        trait_name: &str,
+        use_span: Span,
+        stack: &mut Vec<String>,
+        included_traits: &mut HashSet<String>,
+        own_consts: &HashSet<String>,
+        own_props: &HashSet<String>,
+        own_methods: &HashSet<String>,
+        seen_consts: &mut HashMap<String, String>,
+        seen_props: &mut HashMap<String, String>,
+        seen_methods: &mut HashMap<String, String>,
+        out_consts: &mut Vec<ClassMember>,
+        out_props: &mut Vec<ClassMember>,
+        out_signals: &mut Vec<ClassMember>,
+        out_methods: &mut Vec<ClassMember>,
+    ) -> Result<(), TranspileError> {
+        if stack.iter().any(|s| s == trait_name) {
+            return Err(TranspileError::codegen(
+                format!("Circular trait dependency detected involving `{trait_name}`"),
+                Some(use_span),
+            ));
+        }
+        if !included_traits.insert(trait_name.to_string()) {
+            // Diamond trait inclusion: already expanded once
+            return Ok(());
+        }
+        let Some(trait_decl) = self.symbols.get_trait(trait_name) else {
+            return Err(TranspileError::codegen(
+                format!("Trait `{trait_name}` not found"),
+                Some(use_span),
+            ));
+        };
+
+        stack.push(trait_name.to_string());
+        for member in &trait_decl.members {
+            match member {
+                ClassMember::TraitUse(nested) => {
+                    for nested_name in &nested.traits {
+                        self.collect_trait_members(
+                            nested_name,
+                            nested.span,
+                            stack,
+                            included_traits,
+                            own_consts,
+                            own_props,
+                            own_methods,
+                            seen_consts,
+                            seen_props,
+                            seen_methods,
+                            out_consts,
+                            out_props,
+                            out_signals,
+                            out_methods,
+                        )?;
+                    }
+                }
+                ClassMember::Const(c) => {
+                    if own_consts.contains(&c.name) {
+                        continue;
+                    }
+                    if let Some(prev) = seen_consts.get(&c.name) {
+                        return Err(TranspileError::codegen(
+                            format!(
+                                "Trait constant collision: `{}` is defined in both `{prev}` and `{trait_name}`",
+                                c.name
+                            ),
+                            Some(use_span),
+                        ));
+                    }
+                    seen_consts.insert(c.name.clone(), trait_name.to_string());
+                    out_consts.push(member.clone());
+                }
+                ClassMember::Property(p) => {
+                    if own_props.contains(&p.name) {
+                        continue;
+                    }
+                    if let Some(prev) = seen_props.get(&p.name) {
+                        return Err(TranspileError::codegen(
+                            format!(
+                                "Trait property collision: `${}` is defined in both `{prev}` and `{trait_name}`",
+                                p.name
+                            ),
+                            Some(use_span),
+                        ));
+                    }
+                    seen_props.insert(p.name.clone(), trait_name.to_string());
+                    out_props.push(member.clone());
+                }
+                ClassMember::Method(m) => {
+                    if own_methods.contains(&m.name) {
+                        continue;
+                    }
+                    if let Some(prev) = seen_methods.get(&m.name) {
+                        return Err(TranspileError::codegen(
+                            format!(
+                                "Trait method collision: `{}()` is defined in both `{prev}` and `{trait_name}`; override it in the class to resolve",
+                                m.name
+                            ),
+                            Some(use_span),
+                        ));
+                    }
+                    seen_methods.insert(m.name.clone(), trait_name.to_string());
+                    if is_signal_method(m) {
+                        out_signals.push(member.clone());
+                    } else {
+                        out_methods.push(member.clone());
+                    }
+                }
+            }
+        }
+        stack.pop();
+        Ok(())
     }
 
     fn validate_implements(&self, class: &ClassDecl) -> Result<(), TranspileError> {
@@ -206,6 +423,7 @@ impl Codegen {
                         }
                     }
                 }
+                ClassMember::TraitUse(_) => {}
             }
         }
     }
@@ -314,6 +532,7 @@ impl Codegen {
                         prev_was_method = true;
                     }
                 }
+                ClassMember::TraitUse(_) => {}
             }
         }
 
@@ -1897,12 +2116,8 @@ impl Codegen {
                         return Some(ret.clone());
                     }
                 } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
-                    if let Some(ret) = self
-                        .symbols
-                        .class_methods
-                        .get(&(target_cls, method.clone()))
-                    {
-                        return Some(ret.clone());
+                    if let Some(ret) = self.symbols.lookup_method_return(&target_cls, method) {
+                        return Some(ret);
                     }
                 }
                 match method.as_str() {
@@ -1934,9 +2149,7 @@ impl Codegen {
                 }
                 match class.as_ref() {
                     Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
-                    Expr::Ident(cls, _) => {
-                        self.symbols.class_methods.get(&(cls.clone(), method.clone())).cloned()
-                    }
+                    Expr::Ident(cls, _) => self.symbols.lookup_method_return(cls, method),
                     _ => None,
                 }
             }
@@ -1944,7 +2157,7 @@ impl Codegen {
                 if matches!(target.as_ref(), Expr::This(_)) {
                     self.prop_types.get(prop).cloned()
                 } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
-                    self.symbols.class_props.get(&(target_cls, prop.clone())).cloned()
+                    self.symbols.lookup_prop_type(&target_cls, prop)
                 } else {
                     None
                 }

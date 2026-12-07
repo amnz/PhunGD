@@ -656,6 +656,7 @@ fn is_ident_continue(b: u8) -> bool {
 fn keyword_or_ident(ident: String) -> TokenKind {
     match ident.as_str() {
         "class" => TokenKind::Class,
+        "trait" => TokenKind::Trait,
         "interface" => TokenKind::Interface,
         "implements" => TokenKind::Implements,
         "instanceof" => TokenKind::InstanceOf,

@@ -33,7 +33,7 @@
 
 | 項目 | ルール（OK） | 禁止（NG） |
 | :--- | :--- | :--- |
-| ファイル構成 | 先頭 `<?php`、**1 ファイル = 1 `class` / 1 `enum` / 1 `interface`** | `namespace` の使用、1 ファイルに複数クラス |
+| ファイル構成 | 先頭 `<?php`、**1 ファイル = 1 `class` / 1 `enum` / 1 `interface` / 1 `trait`** | `namespace` の使用、1 ファイルに複数クラス |
 | 比較演算子 | 厳密比較 **`===` / `!==`** のみ使用 | 緩い比較 `==` / `!=`（コンパイルエラー） |
 | 配列・辞書操作 | **`GDArray` / `GDDictionary` の `snake_case` メソッド** + `collect()` / `dict()` | `array_*`, `count()`, `in_array()`, `sort()` 等 |
 | 文字列操作 | **`str($x)->...` の `snake_case` メソッド**（Godot `String` API 準拠） | `str_*`, `strlen()`, `substr()`, `trim()`, `explode()`, `implode()` 等 |
@@ -383,6 +383,73 @@ func try_strike(candidate, raw_damage: float, elem: DamageElement.Type) -> float
 ```
 
 - 通常クラスに対する `$node instanceof Node2D` は GDScript ネイティブの `node is Node2D` に変換されます。
+
+---
+
+## Trait（ゼロコスト Mixin 展開）
+
+GDScript の単一継承の制約を突破するため、PHP の `trait` を**コンパイル時にクラスへ直接インライン展開**します。
+
+### 1. Trait 定義（`scripts/has_health.phun`）
+
+定数・プロパティ・`#[Export]`・`#[Signal]`・メソッド・ネストした `use OtherTrait;` をまとめて定義できます。Trait ファイル自体は `.gd` を出力しません。
+
+```php
+<?php
+
+trait HasHealth
+{
+    #[Export]
+    public float $max_hp = 100.0;
+
+    public float $hp = 100.0;
+
+    #[Signal]
+    public function hp_changed(float $current, float $max): void {}
+
+    public function heal(float $amount): void
+    {
+        $next = $this->hp + $amount;
+        $this->hp = $next > $this->max_hp ? $this->max_hp : $next;
+    }
+
+    public function is_alive(): bool
+    {
+        return $this->hp > 0.0;
+    }
+}
+```
+
+### 2. クラスへの合成（`use HasHealth;` + `implements Damageable`）
+
+```php
+<?php
+
+class TrainingDummy extends RefCounted implements Damageable
+{
+    use HasHealth;
+
+    public string $name = 'Training Dummy';
+    public DamageElement $weakness = DamageElement::Fire;
+
+    public function take_damage(float $amount, DamageElement $elem): float
+    {
+        $multiplier = ($elem === $this->weakness) ? 1.5 : 1.0;
+        $actual = $amount * $multiplier;
+        $this->hp = ($this->hp - $actual) > 0.0 ? ($this->hp - $actual) : 0.0;
+        return $actual;
+    }
+
+    public function get_display_name(): string
+    {
+        return $this->name;
+    }
+}
+```
+
+- `HasHealth` の `$max_hp`・`$hp`・`hp_changed` シグナル・`heal()`・`is_alive()` が `TrainingDummy` の `.gd` にそのまま展開されます。
+- Trait 由来の `is_alive()` も `implements Damageable` の静的検証を満たします。
+- クラス自身が同名メンバーを定義すればオーバーライドでき、複数 Trait 間で未解決の名前衝突がある場合はコンパイルエラーになります。
 
 ---
 

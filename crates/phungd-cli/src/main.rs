@@ -70,7 +70,10 @@ fn run() -> Result<(), String> {
                 .map_err(|e| format!("{}: {e}", path.display()))?;
 
             if gdscript.is_empty() {
-                println!("{} -> (interface erased, no .gd emitted)", path.display());
+                println!(
+                    "{} -> (erased at compile time, no .gd emitted)",
+                    path.display()
+                );
                 erased += 1;
                 continue;
             }
@@ -86,11 +89,11 @@ fn run() -> Result<(), String> {
             println!("{} -> {}", path.display(), out.display());
             emitted += 1;
         }
-        println!("Transpiled {emitted} file(s) ({erased} interface(s) erased).");
+        println!("Transpiled {emitted} file(s) ({erased} interface/trait file(s) erased).");
         return Ok(());
     }
 
-    // Single file mode: scan sibling .phun files to resolve cross-file enums/interfaces/symbols
+    // Single file mode: scan sibling .phun files to resolve cross-file enums/interfaces/traits/symbols
     let mut sibling_files = Vec::new();
     if let Some(parent) = input.parent() {
         let dir = if parent.as_os_str().is_empty() {
@@ -112,7 +115,10 @@ fn run() -> Result<(), String> {
     if to_stdout {
         print!("{gdscript}");
     } else if gdscript.is_empty() {
-        println!("{} -> (interface erased, no .gd emitted)", input.display());
+        println!(
+            "{} -> (erased at compile time, no .gd emitted)",
+            input.display()
+        );
     } else {
         let out = output_path.unwrap_or_else(|| input.with_extension("gd"));
         write_output(&out, &gdscript)?;

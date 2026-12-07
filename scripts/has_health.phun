@@ -1,0 +1,23 @@
+<?php
+
+trait HasHealth
+{
+    #[Export]
+    public float $max_hp = 100.0;
+
+    public float $hp = 100.0;
+
+    #[Signal]
+    public function hp_changed(float $current, float $max): void {}
+
+    public function heal(float $amount): void
+    {
+        $next = $this->hp + $amount;
+        $this->hp = $next > $this->max_hp ? $this->max_hp : $next;
+    }
+
+    public function is_alive(): bool
+    {
+        return $this->hp > 0.0;
+    }
+}

@@ -2,8 +2,9 @@
 
 class TrainingDummy extends RefCounted implements Damageable
 {
+    use HasHealth;
+
     public string $name = 'Training Dummy';
-    public float $hp = 100.0;
     public DamageElement $weakness = DamageElement::Fire;
 
     public function take_damage(float $amount, DamageElement $elem): float
@@ -12,11 +13,6 @@ class TrainingDummy extends RefCounted implements Damageable
         $actual = $amount * $multiplier;
         $this->hp = ($this->hp - $actual) > 0.0 ? ($this->hp - $actual) : 0.0;
         return $actual;
-    }
-
-    public function is_alive(): bool
-    {
-        return $this->hp > 0.0;
     }
 
     public function get_display_name(): string

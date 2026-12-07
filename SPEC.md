@@ -6,10 +6,11 @@ VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的�
 
 ## 基本設計方針
 - **ファイル先頭:** 標準の `<?php` を使用（VSCode の `files.associations` および `intelephense.files.associations` で `*.phun` を PHP 扱いとして編集）。
-- **1ファイル = 1クラス（または 1 Enum / 1 Interface）:**
+- **1ファイル = 1クラス（または 1 Enum / 1 Interface / 1 Trait）:**
   - `class Foo extends Bar` -> `class_name Foo` + `extends Bar`
   - `enum Foo: int` -> `class_name Foo` + `extends RefCounted` + `enum Type { ... }` + 定数エイリアス
   - `interface Foo` -> コンパイル時契約のみ（`.gd` は出力しないゼロコスト型消去）
+  - `trait Foo` -> 利用クラスへインライン展開するゼロコスト Mixin（`.gd` は出力しない）
   - `namespace` は非サポート。
 - **実行基盤:** 100% GDScript VM 上で実行（独自ランタイム不要）。
 - **切り捨てるPHPの負債（トランスパイルエラーとして禁止）:**
@@ -51,6 +52,11 @@ VSCode の既存 PHP 拡張（Intelephense 等）や PHPStan の補完・静的�
   - `$x instanceof T`:
     - `T` が Interface なら `($x != null and $x.has_method("m1") and ...)` へ展開。
     - `T` が通常クラスなら GDScript ネイティブの `x is T` へ展開。
+- **Trait（ゼロコスト Mixin インライン展開）:**
+  - `trait HasHealth { ... }`（定数・プロパティ・`#[Export]`・`#[Signal]`・メソッド・ネスト `use OtherTrait;` をすべてサポート）:
+    - 単体の `.gd` ファイルは出力せず、`use HasHealth;` を宣言したクラスへコンパイル時にメンバーを直接インライン展開する。
+  - `implements Interface` との連携: Trait から展開されたメソッドもインターフェース契約の実装として静的検証を通過する。
+  - 競合解決: クラス自身のメンバーは Trait より優先（オーバーライド）。複数 Trait 間で同名メンバーが衝突し、クラス側でオーバーライドしていない場合はトランスパイルエラー。循環 `use` もエラーとして検出。
 
 ### 2. 型システム・ジェネリクス・ローカル変数の静的型付け
 PHPの予約語（`array`, `object` 等）との衝突を避け、Godot 用のスタブクラス `GDObject` / `GDArray` / `GDDictionary` / `GDString` を使用する。ジェネリクスは PHPDoc から読み取る。

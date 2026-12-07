@@ -44,6 +44,8 @@ impl Parser {
             FileItem::Enum(self.parse_enum(attributes, doc)?)
         } else if self.check(&TokenKind::Interface) {
             FileItem::Interface(self.parse_interface(attributes, doc)?)
+        } else if self.check(&TokenKind::Trait) {
+            FileItem::Trait(self.parse_trait(attributes, doc)?)
         } else {
             FileItem::Class(self.parse_class(attributes, doc)?)
         };
@@ -200,6 +202,31 @@ impl Parser {
         })
     }
 
+    fn parse_trait(
+        &mut self,
+        attributes: Vec<Attribute>,
+        doc: Option<PhpDoc>,
+    ) -> Result<TraitDecl, TranspileError> {
+        let span = self.expect(&TokenKind::Trait)?;
+        let name = self.expect_ident()?;
+
+        self.expect(&TokenKind::LBrace)?;
+        let mut members = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let member = self.parse_class_member()?;
+            members.push(member);
+        }
+        self.expect(&TokenKind::RBrace)?;
+
+        Ok(TraitDecl {
+            attributes,
+            doc,
+            name,
+            members,
+            span,
+        })
+    }
+
     fn parse_class(
         &mut self,
         attributes: Vec<Attribute>,
@@ -270,6 +297,20 @@ impl Parser {
         let attributes = self.parse_attributes()?;
         // Doc comments can also appear after attributes
         let doc = self.take_doc_comments().or(doc);
+
+        // `use TraitA, TraitB;`
+        if self.check(&TokenKind::Use) {
+            let span = self.advance().span;
+            let mut traits = Vec::new();
+            loop {
+                traits.push(self.expect_ident()?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::Semi)?;
+            return Ok(ClassMember::TraitUse(TraitUseDecl { traits, span }));
+        }
 
         let mut visibility = Visibility::Public;
         let mut set_visibility = None;
@@ -1660,6 +1701,8 @@ impl Parser {
             TokenKind::Function => "function".to_string(),
             TokenKind::Fn => "fn".to_string(),
             TokenKind::Class => "class".to_string(),
+            TokenKind::Trait => "trait".to_string(),
+            TokenKind::Use => "use".to_string(),
             TokenKind::Enum => "enum".to_string(),
             TokenKind::Case => "case".to_string(),
             TokenKind::Extends => "extends".to_string(),
