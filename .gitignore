@@ -1,4 +1,5 @@
 /target
 /stubs/godot_stubs.php
+/stubs/godot_stubs_*.php
 /stubs/godot_api_types.json
 /addons/phungd/bin/

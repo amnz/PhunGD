@@ -1,10 +1,9 @@
 <?php
 
 /**
- * PhunGD IDE / Static Analysis Stubs (PhunGD Core Helpers, Attributes & Collections)
- *
  * Godot 4 engine classes, global constants, and utility functions are auto-generated
- * in `stubs/godot_stubs.php` via `phungd gen-stubs --from-godot`.
+ * in `stubs/godot_stubs_builtins.php` and `stubs/godot_stubs_classes_*.php` via
+ * `phungd gen-stubs --from-godot`.
  *
  * This file is only used by IDEs (Intelephense) and static analyzers (PHPStan).
  * It is never executed at runtime; PhunGD transpiles directly to native GDScript.
@@ -118,6 +117,57 @@ final class OnReady
 #[Attribute(Attribute::TARGET_METHOD)]
 final class Signal
 {
+    public function __construct(?GDObject $object = null, string|StringName $signal = '')
+    {
+    }
+
+    public function is_null(): bool
+    {
+        return false;
+    }
+
+    public function get_object(): ?GDObject
+    {
+        return null;
+    }
+
+    public function get_object_id(): int
+    {
+        return 0;
+    }
+
+    public function get_name(): string
+    {
+        return '';
+    }
+
+    public function connect(callable $callable, int $flags = 0): int
+    {
+        return 0;
+    }
+
+    public function disconnect(callable $callable): void
+    {
+    }
+
+    public function is_connected(callable $callable): bool
+    {
+        return false;
+    }
+
+    public function get_connections(): GDArray
+    {
+        return new GDArray();
+    }
+
+    public function has_connections(): bool
+    {
+        return false;
+    }
+
+    public function emit(mixed ...$varargs): void
+    {
+    }
 }
 
 #[Attribute(Attribute::TARGET_METHOD)]

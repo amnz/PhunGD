@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use godot::prelude::*;
-use phungd_core::{GodotApi, GodotTypeIndex, SymbolTable};
+use phungd_core::{
+    DEFAULT_STUB_CHUNK_BYTES, GodotApi, GodotTypeIndex, SymbolTable, write_split_php_stubs,
+};
 
 struct PhunGDExtension;
 
@@ -233,8 +235,10 @@ impl PhunGDTranspiler {
         res
     }
 
-    /// Generate `godot_stubs.php` and `godot_api_types.json` from a dumped `extension_api.json`.
-    /// Returns `{ "ok": bool, "classes": int, "error": String }`.
+    /// Generate split `godot_stubs_*.php` files and `godot_api_types.json` from a dumped `extension_api.json`.
+    /// `stubs_out_path` may be either a directory (e.g. `stubs`) or a legacy `.php` file path
+    /// (in which case split files are written into its parent directory).
+    /// Returns `{ "ok": bool, "classes": int, "files": Array[String], "error": String }`.
     #[func]
     fn generate_stubs(
         ext_api_json_path: GString,
@@ -242,27 +246,51 @@ impl PhunGDTranspiler {
         api_out_path: GString,
     ) -> VarDictionary {
         let mut res = VarDictionary::new();
-        let result = (|| -> Result<i64, String> {
+        let mut files_arr: Array<GString> = Array::new();
+        let result = (|| -> Result<(i64, Vec<PathBuf>), String> {
             let raw = fs::read_to_string(ext_api_json_path.to_string())
                 .map_err(|e| format!("Failed to read extension_api.json: {e}"))?;
             let api = GodotApi::from_extension_api_json(&raw)?;
-            write_output(Path::new(&stubs_out_path.to_string()), &api.generate_php_stubs())?;
+            let out_p = PathBuf::from(stubs_out_path.to_string());
+            let (stubs_dir, prefix) = if out_p.extension().and_then(|e| e.to_str()) == Some("php") {
+                let dir = out_p
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let stem = out_p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("godot_stubs")
+                    .to_string();
+                (dir, stem)
+            } else {
+                (out_p, "godot_stubs".to_string())
+            };
+            let split = api.generate_split_php_stubs_with_prefix(&prefix, DEFAULT_STUB_CHUNK_BYTES);
+            let written = write_split_php_stubs(&stubs_dir, &prefix, &split)?;
             write_output(
                 Path::new(&api_out_path.to_string()),
                 &api.to_type_index().to_json(),
             )?;
-            Ok(api.classes.len() as i64)
+            Ok((api.classes.len() as i64, written))
         })();
 
         match result {
-            Ok(count) => {
+            Ok((count, written)) => {
+                for p in &written {
+                    files_arr.push(&GString::from(&p.to_string_lossy().into_owned()));
+                }
                 res.set("ok", true);
                 res.set("classes", count);
+                res.set("files", &files_arr);
                 res.set("error", "");
             }
             Err(err) => {
                 res.set("ok", false);
                 res.set("classes", 0i64);
+                res.set("files", &files_arr);
                 res.set("error", err);
             }
         }
@@ -288,7 +316,8 @@ fn load_godot_index(path: Option<&Path>) -> Result<Option<GodotTypeIndex>, Strin
     }
     let raw = fs::read_to_string(p)
         .map_err(|e| format!("Failed to read Godot API file '{}': {e}", p.display()))?;
-    if raw.contains("\"builtin_classes\"") && raw.contains("\"classes\"") {
+    if raw.contains("\"header\"") && raw.contains("\"builtin_classes\"") && raw.contains("\"classes\"")
+    {
         Ok(Some(GodotApi::from_extension_api_json(&raw)?.to_type_index()))
     } else {
         Ok(Some(GodotTypeIndex::from_json(&raw)?))

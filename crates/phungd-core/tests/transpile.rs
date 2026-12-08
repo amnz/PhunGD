@@ -1,4 +1,6 @@
-use phungd_core::{GodotApi, GodotTypeIndex, SymbolTable, transpile, transpile_with_symbols};
+use phungd_core::{
+    GodotApi, GodotTypeIndex, SymbolTable, transpile, transpile_with_symbols, write_split_php_stubs,
+};
 
 #[test]
 fn transpiles_stats_manager_phun() {
@@ -660,4 +662,300 @@ fn transpiles_enum_and_cross_file_references_with_pipes_and_closure_pfa() {
     assert!(calc_gd.contains("clamp_damage(apply_defense.call(apply_crit.call(self.apply_element_mod(base_damage, elem, weakness, resist)), defense), 1.0, MAX_DAMAGE)"));
     assert!(calc_gd.contains("(func(__c0): return (func(__p0): return scale.call(__p0, buff_rate, __c0))).call(self.get_bonus_flat(elem))"));
     assert!(calc_gd.contains("return (func(__p0, __p1): return combo.call(__p0, __p1, base_bonus))"));
+}
+
+#[test]
+fn transpiles_builtin_value_types_with_new_and_legacy_syntax() {
+    let src = r#"<?php
+class HexGrid extends Node2D
+{
+    public const array DIRS = [new Vector2i(-1, 0), new Vector2i(1, 0)];
+    public Color $accent = new Color('#8FD18E');
+    public ?Vector2i $hovered = null;
+
+    public function offset(Vector2 $delta = new Vector2(0.0, 0.0)): Vector2
+    {
+        $pos = new Vector2(1.0, 2.0);
+        $tinted = new Color('#8FD18E', 0.5);
+        $pts = new PackedVector2Array([$pos]);
+        $np = new NodePath('Player/Sprite');
+        $sn = new StringName('ui_accept');
+        $legacy = Vector2i(3, 4);
+        $node = new Node2D();
+        $zero = Vector2::ZERO;
+        $sum_x = ($pos + $delta)->x;
+        return $pos + $delta;
+    }
+}
+"#;
+    let gd = transpile(src).expect("builtin value types with `new` should transpile cleanly");
+    assert!(gd.contains("const DIRS = [Vector2i(-1, 0), Vector2i(1, 0)]"));
+    assert!(gd.contains("var accent: Color = Color(\"#8FD18E\")"));
+    // Nullable Godot value type erases to Variant so `= null` is valid in GDScript 4
+    assert!(gd.contains("var hovered = null"));
+    assert!(gd.contains("func offset(delta: Vector2 = Vector2(0.0, 0.0)) -> Vector2:"));
+    assert!(gd.contains("var pos: Vector2 = Vector2(1.0, 2.0)"));
+    assert!(gd.contains("var tinted: Color = Color(\"#8FD18E\", 0.5)"));
+    assert!(gd.contains("var pts: PackedVector2Array = PackedVector2Array([pos])"));
+    assert!(gd.contains("var np: NodePath = NodePath(\"Player/Sprite\")"));
+    assert!(gd.contains("var sn: StringName = StringName(\"ui_accept\")"));
+    // Backward compatibility: legacy function-call syntax still emits `Vector2i(3, 4)`
+    assert!(gd.contains("var legacy: Vector2i = Vector2i(3, 4)"));
+    // Engine classes still emit `.new(...)`
+    assert!(gd.contains("var node: Node2D = Node2D.new()"));
+    assert!(gd.contains("var zero = Vector2.ZERO"));
+    assert!(gd.contains("var sum_x = (pos + delta).x"));
+}
+
+#[test]
+fn generates_builtin_constructors_constants_and_split_stubs() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "global_constants": [ { "name": "MY_CONST", "value": 42 } ],
+        "utility_functions": [],
+        "builtin_classes": [
+            {
+                "name": "Vector2i",
+                "constructors": [
+                    { "index": 0 },
+                    { "index": 1, "arguments": [{ "name": "from", "type": "Vector2i" }] },
+                    { "index": 2, "arguments": [{ "name": "from", "type": "Vector2" }] },
+                    { "index": 3, "arguments": [{ "name": "x", "type": "int" }, { "name": "y", "type": "int" }] }
+                ],
+                "constants": [
+                    { "name": "ZERO", "type": "Vector2i", "value": "Vector2i(0, 0)" },
+                    { "name": "LEFT", "type": "Vector2i", "value": "Vector2i(-1, 0)" }
+                ],
+                "enums": [
+                    { "name": "Axis", "values": [{ "name": "AXIS_X", "value": 0 }, { "name": "AXIS_Y", "value": 1 }] }
+                ],
+                "members": [{ "name": "x", "type": "int" }, { "name": "y", "type": "int" }],
+                "methods": []
+            },
+            {
+                "name": "Color",
+                "constructors": [
+                    { "index": 0 },
+                    { "index": 1, "arguments": [{ "name": "from", "type": "Color" }] },
+                    { "index": 2, "arguments": [{ "name": "code", "type": "String" }] },
+                    { "index": 3, "arguments": [{ "name": "code", "type": "String" }, { "name": "alpha", "type": "float" }] },
+                    { "index": 4, "arguments": [{ "name": "r", "type": "float" }, { "name": "g", "type": "float" }, { "name": "b", "type": "float" }, { "name": "a", "type": "float" }] }
+                ],
+                "constants": [
+                    { "name": "WHITE", "type": "Color", "value": "Color(1, 1, 1, 1)" }
+                ],
+                "members": [{ "name": "r", "type": "float" }],
+                "methods": []
+            },
+            {
+                "name": "PackedVector2Array",
+                "constructors": [
+                    { "index": 0 },
+                    { "index": 1, "arguments": [{ "name": "from", "type": "PackedVector2Array" }] },
+                    { "index": 2, "arguments": [{ "name": "from", "type": "Array" }] }
+                ],
+                "methods": [
+                    { "name": "size", "return_type": "int", "is_static": false, "is_vararg": false },
+                    { "name": "count", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "value", "type": "Vector2" }] },
+                    { "name": "resize", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "new_size", "type": "int" }] }
+                ]
+            }
+        ],
+        "singletons": [],
+        "classes": [
+            { "name": "Object", "methods": [] },
+            { "name": "Node", "inherits": "Object", "methods": [] }
+        ]
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("should parse mini api");
+    let stubs = api.generate_php_stubs();
+
+    // Builtin constructors merged with PHP 8+ union types and optional defaults
+    assert!(stubs.contains(
+        "public function __construct(Vector2i|Vector2|int|null $x = null, ?int $y = null) {}"
+    ));
+    assert!(stubs.contains(
+        "public function __construct(Color|string|float|int|null $r = null, float|int|null $g = null, float|int|null $b = null, float|int|null $a = null) {}"
+    ));
+    assert!(stubs.contains(
+        "public function __construct(PackedVector2Array|GDArray|array|null $from = null) {}"
+    ));
+
+    // Builtin typed constants & enum constants
+    assert!(stubs.contains("public const Vector2i ZERO = new Vector2i();"));
+    assert!(stubs.contains("public const Vector2i LEFT = new Vector2i();"));
+    assert!(stubs.contains("public const int AXIS_X = 0;"));
+    assert!(stubs.contains("public const Color WHITE = new Color();"));
+
+    // Packed*Array skips GDArray methods including `count` to avoid signature mismatch, keeps `resize`
+    assert!(stubs.contains("public function resize(int $new_size): int {}"));
+    assert!(!stubs.contains("public function count("));
+
+    // TypeIndex roundtrip preserves `builtin_classes`
+    let idx = api.to_type_index();
+    let rt = GodotTypeIndex::from_json(&idx.to_json()).unwrap();
+    assert!(rt.builtin_classes.contains("Vector2i"));
+    assert!(rt.builtin_classes.contains("Color"));
+    assert!(rt.builtin_classes.contains("PackedVector2Array"));
+
+    // Split stubs output + stale file cleanup
+    let split = api.generate_split_php_stubs(64 * 1024);
+    assert_eq!(split[0].0, "godot_stubs_builtins.php");
+    assert_eq!(split[1].0, "godot_stubs_classes_1.php");
+    assert!(split[0].1.contains("class Vector2i {"));
+    assert!(split[1].1.contains("class Node extends GDObject {"));
+
+    let tmp_dir = std::env::temp_dir().join(format!("phungd_split_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("godot_stubs.php"), "stale").unwrap();
+    std::fs::write(tmp_dir.join("godot_stubs_classes_99.php"), "stale").unwrap();
+    std::fs::write(tmp_dir.join("phungd_stubs.php"), "keep").unwrap();
+
+    let written = write_split_php_stubs(&tmp_dir, "godot_stubs", &split).unwrap();
+    assert_eq!(written.len(), 2);
+    assert!(!tmp_dir.join("godot_stubs.php").exists());
+    assert!(!tmp_dir.join("godot_stubs_classes_99.php").exists());
+    assert!(tmp_dir.join("phungd_stubs.php").exists());
+    assert!(tmp_dir.join("godot_stubs_builtins.php").exists());
+    assert!(tmp_dir.join("godot_stubs_classes_1.php").exists());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn transpiles_static_property_access_and_visibility() {
+    let counter_src = r#"<?php
+class Counter extends RefCounted
+{
+    public static bool $_initialized = false;
+    public static int $count = 0;
+    public private(set) static int $readonly_total = 0;
+    private static string $secret = 'hidden';
+
+    public static function ensure_init(): void
+    {
+        if (!self::$_initialized) {
+            self::$_initialized = true;
+            self::$count += 1;
+        }
+        $was_init = self::$_initialized;
+        $cur = self::$count;
+    }
+}
+"#;
+    let user_src = r#"<?php
+class CounterUser extends RefCounted
+{
+    public function bump(): int
+    {
+        Counter::$count += 5;
+        $n = Counter::$count;
+        return $n + Counter::$readonly_total;
+    }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(counter_src).unwrap();
+    symbols.register_source(user_src).unwrap();
+
+    let counter_gd = transpile_with_symbols(counter_src, &symbols).expect("Counter should transpile");
+    assert!(counter_gd.contains("static var _initialized: bool = false"));
+    assert!(counter_gd.contains("if not _initialized:"));
+    assert!(counter_gd.contains("_initialized = true"));
+    assert!(counter_gd.contains("count += 1"));
+    assert!(counter_gd.contains("var was_init: bool = _initialized"));
+    assert!(counter_gd.contains("var cur: int = count"));
+
+    let user_gd = transpile_with_symbols(user_src, &symbols).expect("CounterUser should transpile");
+    assert!(user_gd.contains("Counter.count += 5"));
+    assert!(user_gd.contains("var n: int = Counter.count"));
+    assert!(user_gd.contains("return n + Counter.readonly_total"));
+
+    // Cross-class visibility checks must apply to static properties too
+    let bad_read = "<?php class Bad { public function f(): string { return Counter::$secret; } }";
+    assert!(transpile_with_symbols(bad_read, &symbols).is_err());
+
+    let bad_write = "<?php class Bad { public function f(): void { Counter::$readonly_total = 99; } }";
+    assert!(transpile_with_symbols(bad_write, &symbols).is_err());
+}
+
+#[test]
+fn allows_php_keywords_as_member_names_while_forbidding_standalone_eval() {
+    let src = r#"<?php
+class BridgeDemo extends RefCounted
+{
+    public function run(GDObject $obj): mixed
+    {
+        $url = JavaScriptBridge::eval('window.location.href');
+        $m = $obj->match('*.gd');
+        $d = $obj->default();
+        $e = $obj->eval('1 + 1');
+        return $url;
+    }
+}
+"#;
+    let gd = transpile(src).expect("keyword member names like `eval` should transpile");
+    assert!(gd.contains("var url = JavaScriptBridge.eval(\"window.location.href\")"));
+    assert!(gd.contains("var m = obj.match(\"*.gd\")"));
+    assert!(gd.contains("var d = obj.default()"));
+    assert!(gd.contains("var e = obj.eval(\"1 + 1\")"));
+
+    // Standalone `eval(...)` statement and expression must remain forbidden
+    let bad_stmt = "<?php class Bad { public function f(): void { eval('1+1'); } }";
+    assert!(transpile(bad_stmt).is_err());
+
+    let bad_expr = "<?php class Bad { public function f(): mixed { return eval('1+1'); } }";
+    assert!(transpile(bad_expr).is_err());
+}
+
+#[test]
+fn indents_expression_position_match_iife_properly() {
+    let src = r#"<?php
+class TierDemo extends RefCounted
+{
+    public function describe(int $radius, string $prefix): string
+    {
+        $tier = match (true) {
+            $radius === 3 => '初級',
+            $radius === 4 => '中級',
+            default => str($prefix)->to_upper(),
+        };
+
+        if ($radius > 0) {
+            $code = match ($radius) {
+                3 => 'S',
+                4 => 'M',
+                default => 'L',
+            };
+        }
+
+        $fn = function (int $x): string {
+            $sign = match (true) {
+                $x > 0 => 'pos',
+                default => 'nonpos',
+            };
+            return $sign;
+        };
+
+        return $tier;
+    }
+}
+"#;
+    let gd = transpile(src).expect("expression-position match should transpile cleanly");
+
+    // Top-level method body (indent 1) -> IIFE body at indent 2, return at indent 3, close at indent 1
+    assert!(gd.contains(
+        "\tvar tier: String = (func():\n\t\tif radius == 3:\n\t\t\treturn \"初級\"\n\t\telif radius == 4:\n\t\t\treturn \"中級\"\n\t\telse:\n\t\t\treturn prefix.to_upper()\n\t).call()\n"
+    ));
+
+    // Inside `if` block (indent 2) -> IIFE body at indent 3, patterns at indent 4, return at indent 5, close at indent 2
+    assert!(gd.contains(
+        "\t\tvar code: String = (func():\n\t\t\tmatch radius:\n\t\t\t\t3:\n\t\t\t\t\treturn \"S\"\n\t\t\t\t4:\n\t\t\t\t\treturn \"M\"\n\t\t\t\t_:\n\t\t\t\t\treturn \"L\"\n\t\t).call()\n"
+    ));
+
+    // Inside multiline closure (indent 2) -> IIFE body at indent 3, close at indent 2
+    assert!(gd.contains(
+        "\t\tvar sign: String = (func():\n\t\t\tif x > 0:\n\t\t\t\treturn \"pos\"\n\t\t\telse:\n\t\t\t\treturn \"nonpos\"\n\t\t).call()\n"
+    ));
 }

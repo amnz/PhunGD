@@ -14,7 +14,10 @@ use crate::codegen::Codegen;
 use crate::error::TranspileError;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
-pub use crate::godot_api::{GodotApi, GodotTypeIndex};
+pub use crate::godot_api::{
+    DEFAULT_STUB_CHUNK_BYTES, GodotApi, GodotTypeIndex, is_default_builtin_value_type,
+    write_split_php_stubs,
+};
 pub use crate::symbols::{EnumKind, SymbolTable};
 
 /// Parse PhunGD (`.phun`) source code into an AST.

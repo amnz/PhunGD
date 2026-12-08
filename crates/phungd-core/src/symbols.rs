@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TraitDecl, TypeExpr, Visibility};
 use crate::error::TranspileError;
-use crate::godot_api::{GodotTypeIndex, parse_indexed_type};
+use crate::godot_api::{GodotTypeIndex, is_default_builtin_value_type, parse_indexed_type};
 use crate::parse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,7 @@ pub struct SymbolTable {
     pub class_props: HashMap<(String, String), TypeExpr>,
     pub class_members: HashMap<(String, String), MemberAccessInfo>,
     pub utility_functions: HashMap<String, TypeExpr>,
+    pub builtin_classes: HashSet<String>,
 }
 
 impl SymbolTable {
@@ -59,6 +60,9 @@ impl SymbolTable {
     /// Populate Godot engine classes, inheritance, properties, methods, and utility function
     /// return types from a `GodotTypeIndex` (generated from `godot --dump-extension-api`).
     pub fn load_godot_type_index(&mut self, index: &GodotTypeIndex) {
+        for bc in &index.builtin_classes {
+            self.builtin_classes.insert(bc.clone());
+        }
         for (child, parent) in &index.parents {
             self.class_parents
                 .entry(child.clone())
@@ -91,6 +95,10 @@ impl SymbolTable {
 
     pub fn get_enum(&self, name: &str) -> Option<EnumKind> {
         self.enums.get(name).copied()
+    }
+
+    pub fn is_builtin_value_type(&self, name: &str) -> bool {
+        self.builtin_classes.contains(name) || is_default_builtin_value_type(name)
     }
 
     pub fn is_interface(&self, name: &str) -> bool {

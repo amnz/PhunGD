@@ -48,8 +48,8 @@
 
 ### 3. VSCode (Intelephense) で補完を有効化
 1. Godot エディタ上で **`プロジェクト` → `ツール` → `PhunGD: Generate Godot Stubs`** を 1 回実行します。
-   - `res://stubs/godot_stubs.php`（お使いの Godot バージョン完全一致の全クラススタブ）と `res://stubs/godot_api_types.json`（外部 API 自動型推論用キャッシュ）が生成されます。
-   - これら 2 ファイルは自動生成物のため、プロジェクトの `.gitignore` に追加して問題ありません。
+   - `res://stubs/godot_stubs_builtins.php` + `res://stubs/godot_stubs_classes_1.php`, `_2.php`...（Intelephense の 1MB 上限を回避するため約 550KB 単位に自動分割された全クラススタブ）と、`res://stubs/godot_api_types.json`（外部 API 自動型推論用キャッシュ）が生成されます。
+   - これら自動生成ファイルは `.gitignore`（`/stubs/godot_stubs_*.php`, `/stubs/godot_api_types.json`）に追加して問題ありません。
 2. VSCode 拡張 **PHP Intelephense** をインストールし、プロジェクトの `.vscode/settings.json` に以下を追加します：
    ```json
    {
@@ -61,10 +61,11 @@
        "*.phtml",
        "*.phun"
      ],
-     "intelephense.environment.phpVersion": "8.4.0",
+     "intelephense.environment.phpVersion": "8.6.0",
      "intelephense.environment.includePaths": [
        "stubs"
-     ]
+     ],
+     "intelephense.files.maxSize": 5000000
    }
    ```
 
@@ -169,10 +170,14 @@ static func clamp_hp(value: int) -> int:
 ### 主な変換対応
 - `class Name extends Parent` → `class_name Name` + `extends Parent`
 - `__construct(...)` → `_init(...)`（`public int $hp = 100` のコンストラクタ引数昇格にも対応）
-- `private` / `protected` / `public private(set)` / `readonly` はクラス間の不正アクセスをトランスパイル時に静的検証
+- `private` / `protected` / `public private(set)` / `readonly` はクラス間の不正アクセスをトランスパイル時に静的検証（静的プロパティ含む）
 - `parent::foo()` → `super.foo()`
-- `self::CONST` / `self::method()` → `CONST` / `method()`
+- `self::CONST` / `self::$static_prop` / `self::method()` → `CONST` / `static_prop` / `method()`（他クラスは `Foo::$prop` → `Foo.prop`）
 - `$this->prop` / `$this->method()` → `self.prop` / `self.method()`
+- **Godot 組み込み値型（`Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array` 等）の `new` 構文:**
+  - `new Vector2i(-1, 0)` → `Vector2i(-1, 0)`、`new Color('#8FD18E')` → `Color("#8FD18E")`（`.new()` を付けずに値型コンストラクタへ直接展開）
+  - PHP 8.1+ の「New in Initializers」に準拠しているため、`public const array DIRS = [new Vector2i(-1, 0)];` やプロパティ初期値・デフォルト引数にも Intelephense エラーゼロで記述可能（従来の `Vector2i(-1, 0)` 関数形式も後方互換で動作）
+  - `Vector2::ZERO` / `Color::WHITE` 等の組み込み定数や、`JavaScriptBridge::eval(...)` のような PHP 予約語メソッド名にも対応
 - `&&` / `||` / `!` → `and` / `or` / `not`
 - `(int)` / `(float)` / `(bool)` / `(string)` → `int()` / `float()` / `bool()` / `str()`
 - `$dict[$key] ?? $default` → `dict.get(key, default)`
@@ -721,7 +726,7 @@ cargo test --workspace
 cargo run -p phungd-cli -- gen-stubs --from-godot
 ```
 
-- `stubs/godot_stubs.php`: Godot 全クラス・全ユーティリティ関数・全グローバル定数の Intelephense / PHPStan 用スタブ
+- `stubs/godot_stubs_builtins.php` + `stubs/godot_stubs_classes_*.php`: Godot 全クラス・組み込み値型コンストラクタ＆定数・全ユーティリティ関数・全グローバル定数の Intelephense / PHPStan 用スタブ（Intelephense の 1MB 上限を回避するため約 550KB ごとに自動分割出力。`--single-file` で単一ファイル出力も可能）
 - `stubs/godot_api_types.json`: `phungd` が自動読み込みする型キャッシュ。存在すると `FileAccess::open()` や `Time::get_date_dict_from_system()` などの外部 Godot API の戻り値も **`@var` なしで自動型推論**されます。
 
 *(補足: パイプ `|>` は PHP 8.5、PFA `?` は PHP 8.6 の最新仕様のため、Intelephense のパーサバージョンによってはこれら 2 構文に警告波線が表示される場合があります。)*

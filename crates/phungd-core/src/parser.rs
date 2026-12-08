@@ -1301,36 +1301,46 @@ impl Parser {
                 }
                 TokenKind::DoubleColon => {
                     let span = self.advance().span;
-                    let member = self.expect_member_name()?;
-                    if self.match_kind(&TokenKind::LParen) {
-                        if self.check(&TokenKind::Ellipsis)
-                            && matches!(self.peek_kind_at(1), TokenKind::RParen)
-                        {
-                            self.advance(); // ...
-                            self.advance(); // )
-                            expr = Expr::FirstClassCallable {
-                                target: Box::new(Expr::StaticAccess {
-                                    class: Box::new(expr),
-                                    member,
+                    // Static property access: `self::$prop`, `parent::$prop`, `Foo::$bar`
+                    if let TokenKind::Var(var_name) = self.peek_kind().clone() {
+                        self.advance();
+                        expr = Expr::StaticAccess {
+                            class: Box::new(expr),
+                            member: var_name,
+                            span,
+                        };
+                    } else {
+                        let member = self.expect_member_name()?;
+                        if self.match_kind(&TokenKind::LParen) {
+                            if self.check(&TokenKind::Ellipsis)
+                                && matches!(self.peek_kind_at(1), TokenKind::RParen)
+                            {
+                                self.advance(); // ...
+                                self.advance(); // )
+                                expr = Expr::FirstClassCallable {
+                                    target: Box::new(Expr::StaticAccess {
+                                        class: Box::new(expr),
+                                        member,
+                                        span,
+                                    }),
                                     span,
-                                }),
-                                span,
-                            };
+                                };
+                            } else {
+                                let args = self.parse_arg_list()?;
+                                expr = Expr::StaticCall {
+                                    class: Box::new(expr),
+                                    method: member,
+                                    args,
+                                    span,
+                                };
+                            }
                         } else {
-                            let args = self.parse_arg_list()?;
-                            expr = Expr::StaticCall {
+                            expr = Expr::StaticAccess {
                                 class: Box::new(expr),
-                                method: member,
-                                args,
+                                member,
                                 span,
                             };
                         }
-                    } else {
-                        expr = Expr::StaticAccess {
-                            class: Box::new(expr),
-                            member,
-                            span,
-                        };
                     }
                 }
                 TokenKind::LParen => {
@@ -1472,6 +1482,10 @@ impl Parser {
                 };
                 Ok(Expr::New { class, args, span })
             }
+            TokenKind::Eval => Err(TranspileError::unsupported(
+                "`eval` is not supported in PhunGD",
+                span,
+            )),
             other => Err(TranspileError::parse(
                 format!("Unexpected token in expression: {:?}", other),
                 span,
@@ -1678,7 +1692,7 @@ impl Parser {
         }
     }
 
-    /// Member/method names in PHP can be keywords (e.g. `match`, `default`, `fn`, `new`, `static`).
+    /// Member/method names in PHP can be semi-reserved keywords (e.g. `match`, `default`, `eval`, `fn`, `new`, `static`).
     fn expect_member_name(&mut self) -> Result<String, TranspileError> {
         let s = match self.peek_kind().clone() {
             TokenKind::Ident(s) => s,
@@ -1690,6 +1704,7 @@ impl Parser {
             TokenKind::Foreach => "foreach".to_string(),
             TokenKind::While => "while".to_string(),
             TokenKind::If => "if".to_string(),
+            TokenKind::ElseIf => "elseif".to_string(),
             TokenKind::Else => "else".to_string(),
             TokenKind::Return => "return".to_string(),
             TokenKind::Break => "break".to_string(),
@@ -1702,6 +1717,9 @@ impl Parser {
             TokenKind::Fn => "fn".to_string(),
             TokenKind::Class => "class".to_string(),
             TokenKind::Trait => "trait".to_string(),
+            TokenKind::Interface => "interface".to_string(),
+            TokenKind::Implements => "implements".to_string(),
+            TokenKind::InstanceOf => "instanceof".to_string(),
             TokenKind::Use => "use".to_string(),
             TokenKind::Enum => "enum".to_string(),
             TokenKind::Case => "case".to_string(),
@@ -1713,6 +1731,14 @@ impl Parser {
             TokenKind::Readonly => "readonly".to_string(),
             TokenKind::Final => "final".to_string(),
             TokenKind::Abstract => "abstract".to_string(),
+            TokenKind::SelfKw => "self".to_string(),
+            TokenKind::ParentKw => "parent".to_string(),
+            TokenKind::Try => "try".to_string(),
+            TokenKind::Catch => "catch".to_string(),
+            TokenKind::Throw => "throw".to_string(),
+            TokenKind::Yield => "yield".to_string(),
+            TokenKind::Namespace => "namespace".to_string(),
+            TokenKind::Eval => "eval".to_string(),
             other => {
                 return Err(TranspileError::parse(
                     format!("Expected member name, found {:?}", other),
