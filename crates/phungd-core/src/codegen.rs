@@ -1044,6 +1044,15 @@ impl Codegen {
         } = target
         {
             self.check_prop_access_visibility(obj, prop, true, *span)?;
+        } else if let Expr::StaticAccess {
+            class,
+            member,
+            span,
+        } = target
+        {
+            if let Expr::Ident(cls_name, _) = class.as_ref() {
+                self.check_class_member_visibility(cls_name, member, true, *span)?;
+            }
         }
 
         if op == AssignOp::Assign {
@@ -1383,13 +1392,13 @@ impl Codegen {
             }
             Expr::Pipe { left, right, .. } => self.render_pipe(left, right),
             Expr::Index { target, index, .. } => {
-                let t = self.render_expr(target, None)?;
+                let t = self.render_postfix_target(target)?;
                 let i = self.render_expr(index, None)?;
                 Ok(format!("{t}[{i}]"))
             }
             Expr::PropAccess { target, prop, span } => {
                 self.check_prop_access_visibility(target, prop, false, *span)?;
-                let t = self.render_expr(target, None)?;
+                let t = self.render_postfix_target(target)?;
                 Ok(format!("{t}.{prop}"))
             }
             Expr::MethodCall {
@@ -1399,7 +1408,7 @@ impl Codegen {
                 span,
             } => {
                 self.check_prop_access_visibility(target, method, false, *span)?;
-                self.render_method_call(target, method, args)
+                self.render_method_call(target, method, args, base_indent)
             }
             Expr::StaticAccess {
                 class,
@@ -1513,7 +1522,9 @@ impl Codegen {
                 let body_str = sub.out.trim_end_matches('\n');
                 Ok(format!("func({}){ret_ann}:\n{body_str}", ps.join(", ")))
             }
-            Expr::Match { subject, arms, .. } => self.render_match_expr(subject, arms, expected_type),
+            Expr::Match { subject, arms, .. } => {
+                self.render_match_expr(subject, arms, expected_type, base_indent)
+            }
             Expr::New { class, args, .. } => {
                 if class == "GDDictionary" && args.is_empty() {
                     return Ok("{}".to_string());
@@ -1523,7 +1534,13 @@ impl Codegen {
                 }
                 let gd_class = map_class_name(class);
                 let rendered_args = self.render_args(args)?;
-                Ok(format!("{gd_class}.new({rendered_args})"))
+                if self.symbols.is_builtin_value_type(class)
+                    || matches!(class.as_str(), "GDArray" | "GDDictionary" | "GDString")
+                {
+                    Ok(format!("{gd_class}({rendered_args})"))
+                } else {
+                    Ok(format!("{gd_class}.new({rendered_args})"))
+                }
             }
             Expr::PostfixInc { target, is_dec, .. } | Expr::PrefixInc { target, is_dec, .. } => {
                 let t = self.render_expr(target, None)?;
@@ -1767,18 +1784,37 @@ impl Codegen {
         Ok(format!("{invoke_prefix}({rendered_args})"))
     }
 
+    fn render_postfix_target(&self, target: &Expr) -> Result<String, TranspileError> {
+        let t = self.render_expr(target, None)?;
+        if matches!(
+            target,
+            Expr::Binary { .. }
+                | Expr::Unary { .. }
+                | Expr::Ternary { .. }
+                | Expr::Coalesce { .. }
+                | Expr::AssignExpr { .. }
+                | Expr::InstanceOf { .. }
+                | Expr::InterpStr { .. }
+        ) {
+            Ok(format!("({t})"))
+        } else {
+            Ok(t)
+        }
+    }
+
     fn render_method_call(
         &self,
         target: &Expr,
         method: &str,
         args: &[Expr],
+        base_indent: usize,
     ) -> Result<String, TranspileError> {
         if has_placeholder(args) {
-            let t = self.render_expr(target, None)?;
+            let t = self.render_postfix_target(target)?;
             return self.render_pfa(&format!("{t}.{method}"), args);
         }
 
-        let t = self.render_expr(target, None)?;
+        let t = self.render_postfix_target(target)?;
 
         // Zero-cost Collection helper methods (SPEC.md section 7)
         match method {
@@ -1815,8 +1851,12 @@ impl Codegen {
                 } else {
                     "null".to_string()
                 };
+                let b1 = "\t".repeat(base_indent + 1);
+                let b2 = "\t".repeat(base_indent + 2);
+                let b3 = "\t".repeat(base_indent + 3);
+                let close = "\t".repeat(base_indent);
                 return Ok(format!(
-                    "(func(__arr: Array, __fn: Callable): for __x in __arr:\n\tif __fn.call(__x):\n\t\treturn __x\nreturn {def}).call({t}, {pred})"
+                    "(func(__arr: Array, __fn: Callable):\n{b1}for __x in __arr:\n{b2}if __fn.call(__x):\n{b3}return __x\n{b1}return {def}\n{close}).call({t}, {pred})"
                 ));
             }
             _ => {}
@@ -1966,14 +2006,21 @@ impl Codegen {
         subject: &Expr,
         arms: &[MatchArm],
         expected_type: Option<&TypeExpr>,
+        base_indent: usize,
     ) -> Result<String, TranspileError> {
-        // Match used inside an expression -> IIFE lambda
+        // Match used inside an expression -> IIFE lambda indented one level deeper than enclosing block
         let mut sub = Codegen::with_symbols(&self.symbols);
+        sub.current_class = self.current_class.clone();
+        sub.const_types = self.const_types.clone();
+        sub.prop_types = self.prop_types.clone();
+        sub.method_return_types = self.method_return_types.clone();
+        sub.scopes = self.scopes.clone();
         sub.current_return_type = expected_type.cloned();
-        sub.indent = 1;
+        sub.indent = base_indent + 1;
         sub.emit_return_match(subject, arms)?;
-        let body = sub.out.trim_end();
-        Ok(format!("(func():\n{body}\n).call()"))
+        let body = sub.out.trim_end_matches('\n');
+        let close_indent = "\t".repeat(base_indent);
+        Ok(format!("(func():\n{body}\n{close_indent}).call()"))
     }
 
     fn render_args(&self, args: &[Expr]) -> Result<String, TranspileError> {
@@ -2096,6 +2143,9 @@ impl Codegen {
                         "collect" => Some(TypeExpr::Named("GDArray".to_string())),
                         "sname" => Some(TypeExpr::Named("StringName".to_string())),
                         "npath" => Some(TypeExpr::Named("NodePath".to_string())),
+                        other if self.symbols.is_builtin_value_type(other) => {
+                            Some(TypeExpr::Named(other.to_string()))
+                        }
                         other => self.symbols.utility_functions.get(other).cloned(),
                     }
                 } else {
@@ -2163,9 +2213,17 @@ impl Codegen {
                 }
             }
             Expr::StaticAccess { class, member, .. } => match class.as_ref() {
-                Expr::SelfRef(_) => self.const_types.get(member).cloned(),
-                Expr::Ident(cls, _) if self.symbols.get_enum(cls).is_some() => {
-                    Some(TypeExpr::Named(cls.clone()))
+                Expr::SelfRef(_) => self
+                    .const_types
+                    .get(member)
+                    .or_else(|| self.prop_types.get(member))
+                    .cloned(),
+                Expr::Ident(cls, _) => {
+                    if self.symbols.get_enum(cls).is_some() {
+                        Some(TypeExpr::Named(cls.clone()))
+                    } else {
+                        self.symbols.lookup_prop_type(cls, member)
+                    }
                 }
                 _ => None,
             },
@@ -2441,8 +2499,8 @@ fn render_gd_type(ty: &TypeExpr, symbols: &SymbolTable) -> Option<String> {
             other => Some(map_class_name(other).to_string()),
         },
         TypeExpr::Nullable(inner) => {
-            // GDScript primitives cannot hold `null`, so erase type to Variant for nullable primitives
-            if is_gd_primitive(inner) {
+            // GDScript primitives and builtin value types cannot hold `null`, so erase type to Variant
+            if is_gd_non_nullable(inner, symbols) {
                 None
             } else {
                 render_gd_type(inner, symbols)
@@ -2456,7 +2514,7 @@ fn render_gd_type(ty: &TypeExpr, symbols: &SymbolTable) -> Option<String> {
                 .collect();
             let has_null = non_null.len() != items.len();
             if non_null.len() == 1 {
-                if has_null && is_gd_primitive(non_null[0]) {
+                if has_null && is_gd_non_nullable(non_null[0], symbols) {
                     return None;
                 }
                 return render_gd_type(non_null[0], symbols);
@@ -2511,6 +2569,9 @@ fn default_value_for_type(ty: Option<&TypeExpr>, symbols: &SymbolTable) -> Strin
             other => match symbols.get_enum(other) {
                 Some(EnumKind::Pure | EnumKind::Int) => format!("0 as {other}.Type"),
                 Some(EnumKind::String) => "\"\"".to_string(),
+                None if symbols.is_builtin_value_type(other) => {
+                    format!("{}()", map_class_name(other))
+                }
                 None => "null".to_string(),
             },
         },
@@ -2556,6 +2617,7 @@ fn is_callable_expr(expr: &Expr) -> bool {
             | Expr::ArrowFn { .. }
             | Expr::Closure { .. }
             | Expr::PropAccess { .. }
+            | Expr::StaticAccess { .. }
             | Expr::Index { .. }
             | Expr::Call { .. }
             | Expr::MethodCall { .. }
@@ -2637,10 +2699,12 @@ fn is_gd_simple_type(ty: &TypeExpr) -> bool {
     }
 }
 
-fn is_gd_primitive(ty: &TypeExpr) -> bool {
+fn is_gd_non_nullable(ty: &TypeExpr, symbols: &SymbolTable) -> bool {
     matches!(
         ty,
-        TypeExpr::Named(n) if matches!(n.as_str(), "int" | "float" | "bool" | "string" | "mixed")
+        TypeExpr::Named(n)
+            if matches!(n.as_str(), "int" | "float" | "bool" | "string" | "mixed")
+                || symbols.is_builtin_value_type(n)
     )
 }
 
@@ -2662,7 +2726,7 @@ fn bin_prec(op: BinaryOp) -> u8 {
 
 fn is_simple_var_or_prop(expr: &Expr) -> bool {
     match expr {
-        Expr::Var(_, _) | Expr::Ident(_, _) | Expr::This(_) => true,
+        Expr::Var(_, _) | Expr::Ident(_, _) | Expr::This(_) | Expr::StaticAccess { .. } => true,
         Expr::PropAccess { target, .. } => is_simple_var_or_prop(target),
         _ => false,
     }

@@ -6,7 +6,9 @@ use std::process::{self, Command};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use phungd_core::{GodotApi, GodotTypeIndex, SymbolTable};
+use phungd_core::{
+    DEFAULT_STUB_CHUNK_BYTES, GodotApi, GodotTypeIndex, SymbolTable, write_split_php_stubs,
+};
 
 fn main() {
     if let Err(err) = run() {
@@ -382,8 +384,9 @@ fn run_check(args: &[String]) -> Result<(), String> {
 fn run_gen_stubs(args: &[String]) -> Result<(), String> {
     let mut api_json_input: Option<PathBuf> = None;
     let mut from_godot = false;
+    let mut single_file = false;
     let mut godot_bin = "godot".to_string();
-    let mut stubs_out = PathBuf::from("stubs/godot_stubs.php");
+    let mut stubs_out: Option<PathBuf> = None;
     let mut api_out = PathBuf::from("stubs/godot_api_types.json");
 
     let mut i = 0;
@@ -394,6 +397,7 @@ fn run_gen_stubs(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--from-godot" => from_godot = true,
+            "--single-file" => single_file = true,
             "--godot" => {
                 i += 1;
                 let Some(b) = args.get(i) else {
@@ -407,7 +411,7 @@ fn run_gen_stubs(args: &[String]) -> Result<(), String> {
                 let Some(p) = args.get(i) else {
                     return Err("Missing path after -o / --out".to_string());
                 };
-                stubs_out = PathBuf::from(p);
+                stubs_out = Some(PathBuf::from(p));
             }
             "--api-out" => {
                 i += 1;
@@ -442,9 +446,6 @@ fn run_gen_stubs(args: &[String]) -> Result<(), String> {
     let api = GodotApi::from_extension_api_json(&raw_json)
         .map_err(|e| format!("Failed to parse extension_api.json: {e}"))?;
 
-    let php_stubs = api.generate_php_stubs();
-    write_output(&stubs_out, &php_stubs)?;
-
     let type_index = api.to_type_index();
     let index_json = type_index.to_json();
     write_output(&api_out, &index_json)?;
@@ -456,9 +457,46 @@ fn run_gen_stubs(args: &[String]) -> Result<(), String> {
         api.utility_functions.len(),
         api.global_constants.len()
     );
-    println!("  PHP stubs  -> {}", stubs_out.display());
+
+    if single_file {
+        let out_path = stubs_out.unwrap_or_else(|| PathBuf::from("stubs/godot_stubs.php"));
+        let php_stubs = api.generate_php_stubs();
+        write_output(&out_path, &php_stubs)?;
+        println!("  PHP stubs  -> {}", out_path.display());
+    } else {
+        let (stubs_dir, prefix) = resolve_split_stubs_target(stubs_out.as_deref());
+        let split_files =
+            api.generate_split_php_stubs_with_prefix(&prefix, DEFAULT_STUB_CHUNK_BYTES);
+        let written = write_split_php_stubs(&stubs_dir, &prefix, &split_files)?;
+        for path in &written {
+            let kb = fs::metadata(path).map(|m| m.len() / 1024).unwrap_or(0);
+            println!("  PHP stubs  -> {} ({kb} KB)", path.display());
+        }
+    }
+
     println!("  Type index -> {}", api_out.display());
     Ok(())
+}
+
+fn resolve_split_stubs_target(out: Option<&Path>) -> (PathBuf, String) {
+    match out {
+        None => (PathBuf::from("stubs"), "godot_stubs".to_string()),
+        Some(p) if p.extension().and_then(|e| e.to_str()) == Some("php") => {
+            let dir = p
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("godot_stubs")
+                .to_string();
+            (dir, stem)
+        }
+        Some(dir) => (dir.to_path_buf(), "godot_stubs".to_string()),
+    }
 }
 
 fn dump_extension_api_from_godot(godot_bin: &str) -> Result<String, String> {
@@ -508,7 +546,8 @@ fn load_godot_type_index(
         .map_err(|e| format!("Failed to read Godot API file '{}': {e}", path.display()))?;
 
     // Support both compact `godot_api_types.json` and full `extension_api.json`
-    if raw.contains("\"builtin_classes\"") && raw.contains("\"classes\"") {
+    if raw.contains("\"header\"") && raw.contains("\"builtin_classes\"") && raw.contains("\"classes\"")
+    {
         let api = GodotApi::from_extension_api_json(&raw)
             .map_err(|e| format!("Failed to parse '{}': {e}", path.display()))?;
         Ok(Some(api.to_type_index()))
@@ -627,7 +666,8 @@ fn print_usage() {
          GEN-STUBS OPTIONS:\n\
            --from-godot           Invoke `godot --headless --dump-extension-api` automatically\n\
            --godot <bin>          Path to Godot executable (implies --from-godot)\n\
-           -o, --out <path>       Output PHP stubs file (default: stubs/godot_stubs.php)\n\
+           -o, --out <dir|path>   Output stubs directory (default: stubs/, split < 550 KB/file)\n\
+           --single-file          Emit a single monolithic PHP stubs file instead of splitting\n\
            --api-out <path>       Output compact type cache (default: stubs/godot_api_types.json)\n\
          \n\
          GENERAL:\n\

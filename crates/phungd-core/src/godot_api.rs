@@ -1,10 +1,56 @@
 //! Godot 4 `extension_api.json` parser, PHP stub generator (`godot_stubs.php`),
 //! and compact type cache (`godot_api_types.json`) for automatic local variable type inference.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::ast::TypeExpr;
 use crate::json::{JsonValue, escape_json_str, parse_json};
+
+/// Default per-file byte limit for split PHP stubs (~550 KB, safely under Intelephense's 1 MB default).
+pub const DEFAULT_STUB_CHUNK_BYTES: usize = 550 * 1024;
+
+/// Static fallback list of Godot 4 built-in value types (`builtin_classes`) that are constructed
+/// with `TypeName(...)` rather than `TypeName.new(...)` in GDScript.
+pub const DEFAULT_BUILTIN_VALUE_TYPES: &[&str] = &[
+    "Vector2",
+    "Vector2i",
+    "Vector3",
+    "Vector3i",
+    "Vector4",
+    "Vector4i",
+    "Rect2",
+    "Rect2i",
+    "Color",
+    "Transform2D",
+    "Transform3D",
+    "Basis",
+    "Quaternion",
+    "AABB",
+    "Plane",
+    "Projection",
+    "NodePath",
+    "StringName",
+    "RID",
+    "Callable",
+    "Signal",
+    "PackedByteArray",
+    "PackedInt32Array",
+    "PackedInt64Array",
+    "PackedFloat32Array",
+    "PackedFloat64Array",
+    "PackedStringArray",
+    "PackedVector2Array",
+    "PackedVector3Array",
+    "PackedColorArray",
+    "PackedVector4Array",
+];
+
+/// Returns true if `name` is a standard Godot 4 built-in value type (constructed via `Type(...)`).
+pub fn is_default_builtin_value_type(name: &str) -> bool {
+    DEFAULT_BUILTIN_VALUE_TYPES.contains(&name)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct GodotMethodInfo {
@@ -28,8 +74,10 @@ pub struct GodotClassInfo {
     pub inherits: Option<String>,
     pub is_singleton: bool,
     pub is_builtin: bool,
+    pub constructors: Vec<Vec<GodotArgInfo>>,
     pub constants: Vec<(String, i64)>,
-    pub props: Vec<(String, String)>, // (name, godot_type)
+    pub typed_constants: Vec<(String, String)>, // (name, godot_type) for builtin value constants
+    pub props: Vec<(String, String)>,           // (name, godot_type)
     pub methods: Vec<GodotMethodInfo>,
 }
 
@@ -47,6 +95,7 @@ pub struct GodotApi {
 #[derive(Debug, Clone, Default)]
 pub struct GodotTypeIndex {
     pub godot_version: String,
+    pub builtin_classes: BTreeSet<String>,
     pub parents: BTreeMap<String, String>,
     pub methods: BTreeMap<String, BTreeMap<String, String>>,
     pub props: BTreeMap<String, BTreeMap<String, String>>,
@@ -151,25 +200,72 @@ impl GodotApi {
                     },
                     is_singleton: false,
                     is_builtin: true,
+                    constructors: Vec::new(),
                     constants: Vec::new(),
+                    typed_constants: Vec::new(),
                     props: Vec::new(),
                     methods: Vec::new(),
                 };
+                if let Some(ctors) = bc.get("constructors").and_then(|v| v.as_array()) {
+                    for c in ctors {
+                        info.constructors.push(parse_args(c.get("arguments")));
+                    }
+                }
+                let mut seen_consts = HashSet::new();
+                if let Some(consts) = bc.get("constants").and_then(|v| v.as_array()) {
+                    for c in consts {
+                        let Some(cn) = c.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if !is_valid_php_ident(cn) || !seen_consts.insert(cn.to_string()) {
+                            continue;
+                        }
+                        if let Some(cv) = c.get("value").and_then(|v| v.as_i64()) {
+                            info.constants.push((cn.to_string(), cv));
+                        } else if let Some(ct) = c.get("type").and_then(|v| v.as_str()) {
+                            info.typed_constants.push((cn.to_string(), ct.to_string()));
+                        }
+                    }
+                }
+                if let Some(enums) = bc.get("enums").and_then(|v| v.as_array()) {
+                    for en in enums {
+                        if let Some(vals) = en.get("values").and_then(|v| v.as_array()) {
+                            for v in vals {
+                                if let (Some(cn), Some(cv)) = (
+                                    v.get("name").and_then(|x| x.as_str()),
+                                    v.get("value").and_then(|x| x.as_i64()),
+                                ) {
+                                    if is_valid_php_ident(cn) && seen_consts.insert(cn.to_string())
+                                    {
+                                        info.constants.push((cn.to_string(), cv));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut seen_props = HashSet::new();
                 if let Some(members) = bc.get("members").and_then(|v| v.as_array()) {
                     for m in members {
                         if let (Some(mn), Some(mt)) = (
                             m.get("name").and_then(|v| v.as_str()),
                             m.get("type").and_then(|v| v.as_str()),
                         ) {
-                            info.props.push((mn.to_string(), mt.to_string()));
+                            if is_valid_php_ident(mn) && seen_props.insert(mn.to_string()) {
+                                info.props.push((mn.to_string(), mt.to_string()));
+                            }
                         }
                     }
                 }
+                let mut seen_methods = HashSet::new();
                 if let Some(methods) = bc.get("methods").and_then(|v| v.as_array()) {
                     for m in methods {
                         let Some(mn) = m.get("name").and_then(|v| v.as_str()) else {
                             continue;
                         };
+                        if !is_valid_php_ident(mn) || !seen_methods.insert(mn.to_string()) {
+                            continue;
+                        }
                         let is_static = m.get("is_static").and_then(|v| v.as_bool()).unwrap_or(false);
                         let is_vararg = m.get("is_vararg").and_then(|v| v.as_bool()).unwrap_or(false);
                         let return_type = m
@@ -207,7 +303,9 @@ impl GodotApi {
                     inherits,
                     is_singleton,
                     is_builtin: false,
+                    constructors: Vec::new(),
                     constants: Vec::new(),
+                    typed_constants: Vec::new(),
                     props: Vec::new(),
                     methods: Vec::new(),
                 };
@@ -296,6 +394,7 @@ impl GodotApi {
     pub fn to_type_index(&self) -> GodotTypeIndex {
         let mut idx = GodotTypeIndex {
             godot_version: self.godot_version.clone(),
+            builtin_classes: BTreeSet::new(),
             parents: BTreeMap::new(),
             methods: BTreeMap::new(),
             props: BTreeMap::new(),
@@ -312,6 +411,9 @@ impl GodotApi {
 
         for cls in &self.classes {
             let cls_name = php_class_name(&cls.name).to_string();
+            if cls.is_builtin {
+                idx.builtin_classes.insert(cls_name.clone());
+            }
             if let Some(ref parent) = cls.inherits {
                 idx.parents
                     .insert(cls_name.clone(), php_class_name(parent).to_string());
@@ -343,15 +445,99 @@ impl GodotApi {
         idx
     }
 
-    /// Generate complete Intelephense / PHPStan stubs (`stubs/godot_stubs.php`).
+    /// Generate complete Intelephense / PHPStan stubs as a single PHP string.
     pub fn generate_php_stubs(&self) -> String {
         let mut out = String::with_capacity(2 * 1024 * 1024);
-        out.push_str("<?php\n\n");
-        out.push_str(&format!(
-            "/**\n * Auto-generated Godot 4 API stubs for PhunGD (source: {}).\n * Do not edit manually; regenerate with `phungd gen-stubs --from-godot`.\n */\n\n",
-            self.godot_version
-        ));
+        out.push_str(&self.stub_file_header("all Godot 4 APIs"));
+        self.write_globals_and_utilities(&mut out);
 
+        let (parent_map, class_methods_map, class_props_map) = self.build_hierarchy_maps();
+        out.push_str("// === Godot Builtin & Engine Classes ===\n");
+        for cls in &self.classes {
+            self.write_class_stub(&mut out, cls, &parent_map, &class_methods_map, &class_props_map);
+        }
+        out
+    }
+
+    /// Generate Intelephense-friendly split PHP stub files so no single file exceeds
+    /// `max_bytes_per_file` (default `DEFAULT_STUB_CHUNK_BYTES`, staying well below
+    /// Intelephense's 1 MB `intelephense.files.maxSize` default limit).
+    ///
+    /// Returns `(filename, content)` pairs such as:
+    /// - `godot_stubs_builtins.php`
+    /// - `godot_stubs_classes_1.php`, `godot_stubs_classes_2.php`, ...
+    pub fn generate_split_php_stubs(&self, max_bytes_per_file: usize) -> Vec<(String, String)> {
+        self.generate_split_php_stubs_with_prefix("godot_stubs", max_bytes_per_file)
+    }
+
+    pub fn generate_split_php_stubs_with_prefix(
+        &self,
+        prefix: &str,
+        max_bytes_per_file: usize,
+    ) -> Vec<(String, String)> {
+        let limit = max_bytes_per_file.max(32 * 1024);
+        let (parent_map, class_methods_map, class_props_map) = self.build_hierarchy_maps();
+        let mut files: Vec<(String, String)> = Vec::new();
+
+        // 1. Builtins file: global constants/enums, utility functions, and builtin value classes
+        let mut builtins = String::with_capacity(256 * 1024);
+        builtins.push_str(&self.stub_file_header("global constants, utilities, and builtin value types"));
+        self.write_globals_and_utilities(&mut builtins);
+        builtins.push_str("// === Godot Builtin Value Types ===\n");
+        for cls in self.classes.iter().filter(|c| c.is_builtin) {
+            self.write_class_stub(
+                &mut builtins,
+                cls,
+                &parent_map,
+                &class_methods_map,
+                &class_props_map,
+            );
+        }
+        files.push((format!("{prefix}_builtins.php"), builtins));
+
+        // 2. Engine classes split across chunk files under `limit` bytes each
+        let mut chunk_idx = 1usize;
+        let mut chunk = String::with_capacity(limit);
+        chunk.push_str(&self.stub_file_header(&format!("engine classes part {chunk_idx}")));
+        chunk.push_str("// === Godot Engine Classes ===\n");
+        let mut chunk_has_classes = false;
+
+        for cls in self.classes.iter().filter(|c| !c.is_builtin) {
+            let mut cls_buf = String::with_capacity(1024);
+            self.write_class_stub(
+                &mut cls_buf,
+                cls,
+                &parent_map,
+                &class_methods_map,
+                &class_props_map,
+            );
+
+            if chunk_has_classes && chunk.len() + cls_buf.len() > limit {
+                files.push((format!("{prefix}_classes_{chunk_idx}.php"), chunk));
+                chunk_idx += 1;
+                chunk = String::with_capacity(limit);
+                chunk.push_str(&self.stub_file_header(&format!("engine classes part {chunk_idx}")));
+                chunk.push_str("// === Godot Engine Classes ===\n");
+            }
+            chunk.push_str(&cls_buf);
+            chunk_has_classes = true;
+        }
+
+        if chunk_has_classes {
+            files.push((format!("{prefix}_classes_{chunk_idx}.php"), chunk));
+        }
+
+        files
+    }
+
+    fn stub_file_header(&self, section: &str) -> String {
+        format!(
+            "<?php\n\n/**\n * Auto-generated Godot 4 API stubs for PhunGD ({section}; source: {}).\n * Do not edit manually; regenerate with `phungd gen-stubs --from-godot`.\n */\n\n",
+            self.godot_version
+        )
+    }
+
+    fn write_globals_and_utilities(&self, out: &mut String) {
         // 1. Global constants & enums
         out.push_str("// === Global Constants & Enums ===\n");
         for (name, val) in &self.global_constants {
@@ -372,8 +558,15 @@ impl GodotApi {
             out.push_str(&format!("function {}({params}): {ret} {{}}\n", u.name));
         }
         out.push('\n');
+    }
 
-        // Build parent lookup to avoid incompatible PHP method/property redeclarations across inheritance
+    fn build_hierarchy_maps(
+        &self,
+    ) -> (
+        HashMap<&str, &str>,
+        HashMap<&str, HashSet<&str>>,
+        HashMap<&str, HashSet<&str>>,
+    ) {
         let mut parent_map: HashMap<&str, &str> = HashMap::new();
         let mut class_methods_map: HashMap<&str, HashSet<&str>> = HashMap::new();
         let mut class_props_map: HashMap<&str, HashSet<&str>> = HashMap::new();
@@ -390,64 +583,122 @@ impl GodotApi {
                 cls.props.iter().map(|(n, _)| n.as_str()).collect(),
             );
         }
+        (parent_map, class_methods_map, class_props_map)
+    }
 
-        // 3. Builtin & Engine classes
-        out.push_str("// === Godot Builtin & Engine Classes ===\n");
-        for cls in &self.classes {
-            let cname = php_class_name(&cls.name);
-            if let Some(ref parent) = cls.inherits {
-                let pname = php_class_name(parent);
-                out.push_str(&format!("class {cname} extends {pname} {{\n"));
-            } else {
-                out.push_str(&format!("class {cname} {{\n"));
-            }
-
-            for (cn, cv) in &cls.constants {
-                if is_valid_php_ident(cn) {
-                    out.push_str(&format!("    public const int {cn} = {cv};\n"));
-                }
-            }
-
-            // Collect ancestor property/method names so child stubs don't trigger PHP LSP mismatch warnings
-            let ancestor_props = collect_ancestor_names(&cls.name, &parent_map, &class_props_map);
-            let ancestor_methods = collect_ancestor_names(&cls.name, &parent_map, &class_methods_map);
-
-            for (pn, pt) in &cls.props {
-                if ancestor_props.contains(pn.as_str()) {
-                    continue;
-                }
-                let php_ty = format_php_prop_type(pt);
-                out.push_str(&format!("    public {php_ty} ${pn};\n"));
-            }
-
-            for m in &cls.methods {
-                // Skip methods inherited from GDArray on Packed*Array or conflicting parent signatures
-                if cls.is_builtin
-                    && cls.inherits.as_deref() == Some("GDArray")
-                    && matches!(
-                        m.name.as_str(),
-                        "is_empty" | "size" | "append" | "has" | "pop_front" | "pop_back"
-                    )
-                {
-                    continue;
-                }
-                if ancestor_methods.contains(m.name.as_str()) {
-                    continue;
-                }
-                let static_kw = if m.is_static { "static " } else { "" };
-                let params = format_php_stub_params(&m.args, m.is_vararg);
-                let ret = format_php_return_type(m.return_type.as_deref());
-                out.push_str(&format!(
-                    "    public {static_kw}function {}({params}): {ret} {{}}\n",
-                    m.name
-                ));
-            }
-
-            out.push_str("}\n");
+    fn write_class_stub(
+        &self,
+        out: &mut String,
+        cls: &GodotClassInfo,
+        parent_map: &HashMap<&str, &str>,
+        class_methods_map: &HashMap<&str, HashSet<&str>>,
+        class_props_map: &HashMap<&str, HashSet<&str>>,
+    ) {
+        let cname = php_class_name(&cls.name);
+        if let Some(ref parent) = cls.inherits {
+            let pname = php_class_name(parent);
+            out.push_str(&format!("class {cname} extends {pname} {{\n"));
+        } else {
+            out.push_str(&format!("class {cname} {{\n"));
         }
 
-        out
+        for (cn, cv) in &cls.constants {
+            if is_valid_php_ident(cn) {
+                out.push_str(&format!("    public const int {cn} = {cv};\n"));
+            }
+        }
+
+        for (cn, ct) in &cls.typed_constants {
+            if is_valid_php_ident(cn) {
+                if let Some((php_ty, init)) = format_php_typed_const(ct) {
+                    out.push_str(&format!("    public const {php_ty} {cn} = {init};\n"));
+                }
+            }
+        }
+
+        // Collect ancestor property/method names so child stubs don't trigger PHP LSP mismatch warnings
+        let ancestor_props = collect_ancestor_names(&cls.name, parent_map, class_props_map);
+        let ancestor_methods = collect_ancestor_names(&cls.name, parent_map, class_methods_map);
+
+        for (pn, pt) in &cls.props {
+            if ancestor_props.contains(pn.as_str()) {
+                continue;
+            }
+            let php_ty = format_php_prop_type(pt);
+            out.push_str(&format!("    public {php_ty} ${pn};\n"));
+        }
+
+        if cls.is_builtin && !cls.constructors.is_empty() {
+            let ctor_params = format_merged_constructor_params(&cls.constructors);
+            out.push_str(&format!("    public function __construct({ctor_params}) {{}}\n"));
+        }
+
+        for m in &cls.methods {
+            // Skip methods inherited from GDArray on Packed*Array to prevent PHP signature mismatch
+            if cls.is_builtin
+                && cls.inherits.as_deref() == Some("GDArray")
+                && is_gd_array_stub_method(&m.name)
+            {
+                continue;
+            }
+            if ancestor_methods.contains(m.name.as_str()) {
+                continue;
+            }
+            let static_kw = if m.is_static { "static " } else { "" };
+            let params = format_php_stub_params(&m.args, m.is_vararg);
+            let ret = format_php_return_type(m.return_type.as_deref());
+            out.push_str(&format!(
+                "    public {static_kw}function {}({params}): {ret} {{}}\n",
+                m.name
+            ));
+        }
+
+        out.push_str("}\n");
     }
+}
+
+/// Write split PHP stub files into `stubs_dir`, removing any stale `<prefix>.php`
+/// or `<prefix>_*.php` files generated by previous runs so Intelephense never sees
+/// duplicate or orphaned class definitions.
+pub fn write_split_php_stubs(
+    stubs_dir: &Path,
+    prefix: &str,
+    files: &[(String, String)],
+) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(stubs_dir).map_err(|e| {
+        format!(
+            "Failed to create stubs directory '{}': {e}",
+            stubs_dir.display()
+        )
+    })?;
+
+    let legacy_single = format!("{prefix}.php");
+    let split_prefix = format!("{prefix}_");
+    if let Ok(entries) = fs::read_dir(stubs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname == legacy_single
+                || (fname.starts_with(&split_prefix) && fname.ends_with(".php"))
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    let mut written = Vec::with_capacity(files.len());
+    for (name, content) in files {
+        let out_path = stubs_dir.join(name);
+        fs::write(&out_path, content)
+            .map_err(|e| format!("Failed to write '{}': {e}", out_path.display()))?;
+        written.push(out_path);
+    }
+    Ok(written)
 }
 
 impl GodotTypeIndex {
@@ -458,6 +709,16 @@ impl GodotTypeIndex {
             "  \"godot_version\": {},\n",
             escape_json_str(&self.godot_version)
         ));
+
+        // builtin_classes
+        out.push_str("  \"builtin_classes\": [");
+        for (i, b) in self.builtin_classes.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&escape_json_str(b));
+        }
+        out.push_str("],\n");
 
         // parents
         out.push_str("  \"parents\": {");
@@ -521,6 +782,13 @@ impl GodotTypeIndex {
 
         if let Some(v) = root.get("godot_version").and_then(|v| v.as_str()) {
             idx.godot_version = v.to_string();
+        }
+        if let Some(arr) = root.get("builtin_classes").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    idx.builtin_classes.insert(s.to_string());
+                }
+            }
         }
         if let Some(obj) = root.get("parents").and_then(|v| v.as_object()) {
             for (k, v) in obj {
@@ -668,10 +936,13 @@ fn format_php_param_type(godot_ty: &str) -> String {
         "int" => "int".to_string(),
         "float" => "float|int".to_string(),
         "bool" => "bool".to_string(),
-        "String" | "StringName" | "NodePath" => "string".to_string(),
+        "String" => "string".to_string(),
+        "StringName" => "string|StringName".to_string(),
+        "NodePath" => "string|NodePath".to_string(),
         "Callable" => "callable".to_string(),
         "Signal" => "mixed".to_string(),
         "Object" => "?GDObject".to_string(),
+        other if is_default_builtin_value_type(other) => other.to_string(),
         other if is_valid_php_ident(other) => format!("?{other}"),
         _ => "mixed".to_string(),
     }
@@ -698,6 +969,7 @@ fn format_php_prop_type(godot_ty: &str) -> String {
         "Callable" => "mixed".to_string(),
         "Signal" => "mixed".to_string(),
         "Object" => "?GDObject".to_string(),
+        other if is_default_builtin_value_type(other) => other.to_string(),
         other if is_valid_php_ident(other) => format!("?{other}"),
         _ => "mixed".to_string(),
     }
@@ -728,6 +1000,7 @@ fn format_php_return_type(godot_ty: Option<&str>) -> String {
         "Callable" => "callable".to_string(),
         "Signal" => "mixed".to_string(),
         "Object" => "?GDObject".to_string(),
+        other if is_default_builtin_value_type(other) => other.to_string(),
         other if is_valid_php_ident(other) => format!("?{other}"),
         _ => "mixed".to_string(),
     }
@@ -754,13 +1027,17 @@ fn format_php_stub_params(args: &[GodotArgInfo], is_vararg: bool) -> String {
                     "int" => " = 0",
                     "float|int" => " = 0.0",
                     "bool" => " = false",
-                    "string" => " = ''",
+                    "string" | "string|StringName" | "string|NodePath" => " = ''",
                     "GDArray|array" | "GDDictionary|array" => " = []",
                     _ => " = null",
                 }
             };
             if def == " = null" && !php_ty.starts_with('?') && php_ty != "mixed" {
-                parts.push(format!("?{php_ty} ${pname} = null"));
+                if php_ty.contains('|') {
+                    parts.push(format!("{php_ty}|null ${pname} = null"));
+                } else {
+                    parts.push(format!("?{php_ty} ${pname} = null"));
+                }
             } else {
                 parts.push(format!("{php_ty} ${pname}{def}"));
             }
@@ -820,6 +1097,150 @@ fn is_valid_php_ident(s: &str) -> bool {
     bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+fn format_php_typed_const(godot_ty: &str) -> Option<(String, String)> {
+    match godot_ty {
+        "int" => Some(("int".to_string(), "0".to_string())),
+        "float" => Some(("float".to_string(), "0.0".to_string())),
+        "bool" => Some(("bool".to_string(), "false".to_string())),
+        "String" => Some(("string".to_string(), "''".to_string())),
+        other if is_valid_php_ident(other) && !is_skipped_builtin_class(other) => {
+            let cls = php_class_name(other);
+            Some((cls.to_string(), format!("new {cls}()")))
+        }
+        _ => None,
+    }
+}
+
+/// Merge all Godot builtin constructor overloads into a single PHP 8+ `__construct(...)`
+/// signature using union types and optional defaults so every valid Godot overload passes
+/// Intelephense / PHPStan without errors.
+fn format_merged_constructor_params(ctors: &[Vec<GodotArgInfo>]) -> String {
+    let max_arity = ctors.iter().map(|a| a.len()).max().unwrap_or(0);
+    if max_arity == 0 {
+        return String::new();
+    }
+    let min_arity = ctors.iter().map(|a| a.len()).min().unwrap_or(0);
+    let mut parts = Vec::with_capacity(max_arity);
+    let mut seen_names = HashSet::new();
+
+    for pos in 0..max_arity {
+        // Choose parameter name from the highest-arity constructor defining `pos`
+        // (e.g. `Vector2($x, $y)`, `Color($r, $g, $b, $a)` instead of `$from`).
+        let raw_name = ctors
+            .iter()
+            .filter(|args| args.len() > pos)
+            .max_by_key(|args| args.len())
+            .map(|args| args[pos].name.as_str())
+            .unwrap_or("arg");
+        let mut pname = sanitize_php_var(raw_name, pos);
+        while !seen_names.insert(pname.clone()) {
+            pname.push('_');
+        }
+
+        let mut is_mixed = false;
+        let mut atoms: Vec<String> = Vec::new();
+        let mut optional = pos >= min_arity;
+
+        for args in ctors {
+            let Some(arg) = args.get(pos) else {
+                continue;
+            };
+            if arg.has_default {
+                optional = true;
+            }
+            match collect_php_ctor_type_atoms(&arg.ty) {
+                None => is_mixed = true,
+                Some(list) => {
+                    for atom in list {
+                        if !atoms.contains(&atom) {
+                            atoms.push(atom);
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_mixed || atoms.is_empty() {
+            if optional {
+                parts.push(format!("mixed ${pname} = null"));
+            } else {
+                parts.push(format!("mixed ${pname}"));
+            }
+        } else if optional {
+            if atoms.len() == 1 {
+                parts.push(format!("?{} ${pname} = null", atoms[0]));
+            } else {
+                parts.push(format!("{}|null ${pname} = null", atoms.join("|")));
+            }
+        } else {
+            parts.push(format!("{} ${pname}", atoms.join("|")));
+        }
+    }
+
+    parts.join(", ")
+}
+
+fn collect_php_ctor_type_atoms(godot_ty: &str) -> Option<Vec<String>> {
+    if godot_ty.is_empty()
+        || godot_ty == "Variant"
+        || godot_ty.contains('*')
+        || godot_ty.contains(' ')
+        || godot_ty.contains(',')
+    {
+        return None;
+    }
+    if godot_ty.starts_with("enum::") || godot_ty.starts_with("bitfield::") {
+        return Some(vec!["int".to_string()]);
+    }
+    if godot_ty.starts_with("typedarray::") || godot_ty == "Array" {
+        return Some(vec!["GDArray".to_string(), "array".to_string()]);
+    }
+    if godot_ty.starts_with("typeddictionary::") || godot_ty == "Dictionary" {
+        return Some(vec!["GDDictionary".to_string(), "array".to_string()]);
+    }
+    match godot_ty {
+        "int" => Some(vec!["int".to_string()]),
+        "float" => Some(vec!["float".to_string(), "int".to_string()]),
+        "bool" => Some(vec!["bool".to_string()]),
+        "String" => Some(vec!["string".to_string()]),
+        "StringName" => Some(vec!["string".to_string(), "StringName".to_string()]),
+        "NodePath" => Some(vec!["string".to_string(), "NodePath".to_string()]),
+        "Callable" => Some(vec!["callable".to_string()]),
+        "Signal" => Some(vec!["Signal".to_string()]),
+        "Object" => Some(vec!["GDObject".to_string()]),
+        other if is_valid_php_ident(other) => Some(vec![other.to_string()]),
+        _ => None,
+    }
+}
+
+fn is_gd_array_stub_method(name: &str) -> bool {
+    matches!(
+        name,
+        "is_empty"
+            | "size"
+            | "append"
+            | "pop_front"
+            | "pop_back"
+            | "has"
+            | "filter"
+            | "map"
+            | "any"
+            | "all"
+            | "reduce"
+            | "sum"
+            | "avg"
+            | "count"
+            | "each"
+            | "pluck"
+            | "first"
+            | "offsetExists"
+            | "offsetGet"
+            | "offsetSet"
+            | "offsetUnset"
+            | "getIterator"
+    )
+}
+
 fn is_skipped_builtin_class(name: &str) -> bool {
     matches!(
         name,
@@ -828,8 +1249,6 @@ fn is_skipped_builtin_class(name: &str) -> bool {
             | "int"
             | "float"
             | "String"
-            | "StringName"
-            | "NodePath"
             | "Callable"
             | "Signal"
             | "Dictionary"

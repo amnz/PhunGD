@@ -126,13 +126,14 @@ func _on_generate_stubs() -> void:
 		push_error("[PhunGD] Failed to dump extension_api.json (exit=%d). You can also run `phungd gen-stubs --from-godot` via CLI." % exit_code)
 		return
 
-	var stubs_out := ProjectSettings.globalize_path("res://stubs/godot_stubs.php")
+	var stubs_out := ProjectSettings.globalize_path("res://stubs")
 	var api_out := ProjectSettings.globalize_path("res://stubs/godot_api_types.json")
 	var res: Dictionary = PhunGDTranspiler.generate_stubs(dump_path, stubs_out, api_out)
 	DirAccess.remove_absolute(dump_path)
 
 	if bool(res.get("ok", false)):
-		print("[PhunGD] Generated stubs for %d Godot classes -> res://stubs/godot_stubs.php" % int(res.get("classes", 0)))
+		var files: Array = res.get("files", [])
+		print("[PhunGD] Generated stubs for %d Godot classes across %d file(s) -> res://stubs/" % [int(res.get("classes", 0)), files.size()])
 	else:
 		push_error("[PhunGD] Stub generation failed: " + str(res.get("error", "")))
 

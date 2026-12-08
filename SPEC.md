@@ -69,7 +69,7 @@ PHPの予約語（`array`, `object` 等）との衝突を避け、Godot 用の�
   - `GDObject` -> `Object`
   - `GDArray` -> `Array`、`GDDictionary` -> `Dictionary`
   - `GDDictionary|array` / `GDArray|array` -> `Dictionary` / `Array`（PHP のプロパティデフォルト値で配列リテラルを許容するための正規化）
-  - Nullable `?T` -> クラス型は `T`、プリミティブ型は Variant（GDScript のプリミティブは `null` 非許容のため）
+  - Nullable `?T` -> クラス型は `T`、プリミティブ型および Godot 組み込み値型（`Vector2`, `Color` 等）は Variant（GDScript では `null` 非許容のため）
 - **ジェネリクス（PHPDocから展開）:**
   - `/** @var GDArray<int> */ public GDArray $scores;` -> `var scores: Array[int]`
   - `/** @var GDDictionary<string, int> */ public GDDictionary $map;` -> `var map: Dictionary[String, int]`
@@ -94,7 +94,9 @@ PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
 
 ### 4. 変数・演算子・式
 - `$this->foo` -> `self.foo`
-- `self::FOO` / `self::bar()` -> `FOO` / `bar()`
+- `self::FOO` / `self::$prop` / `self::bar()` -> `FOO` / `prop` / `bar()`（他クラスの静的プロパティ `Foo::$bar` -> `Foo.bar`、可視性チェック・型推論対応）
+- **Godot 組み込み値型の `new` 構文:** `Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array`, `NodePath`, `StringName` 等の `builtin_classes` に対して `new Type(...)` を書くと `Type.new(...)` ではなく `Type(...)` へ展開する（PHP 8.1+ の `const` / プロパティ初期値 / デフォルト引数で有効。従来の関数形式 `Vector2(...)` も後方互換で維持）。通常エンジン/ユーザー クラスは従来どおり `ClassName.new(...)`。
+- **予約語メンバー名:** `JavaScriptBridge::eval(...)` や `$obj->match(...)` のように `::` / `->` の右辺に PHP 予約語が来るケースをメンバー名として許容（単体の `eval(...)` 文・式呼び出しの禁止は維持）。
 - `$var` -> `var`（`$` を除去。ローカル変数の初回代入時に自動で `var` 宣言を付与）
 - `->` -> `.`、`::` -> `.`
 - `===` / `!==` -> `==` / `!=`（`==` / `!=` はエラー）
@@ -176,8 +178,9 @@ PHP 標準の `array_*` / `str_*` 関数群は廃止し、Godot 標準の `snake
 ## IDEサポート（スタブファイル構成 & 自動生成）
 トランスパイラと併せて、VSCode / PHPStan 用のスタブファイルと `.vscode/settings.json` をプロジェクト内に配置する（実行時は読み込まれない）。
 - `stubs/phungd_stubs.php`: PhunGD 固有のスタブ（`GDArray<T>`, `GDDictionary<K, V>`, `GDString`, `await()`/`node()`/`unique_node()`/`sname()`/`npath()`/`preload()`/`collect()`/`dict()`/`str()`, Godot アトリビュート群）
-- `stubs/godot_stubs.php` & `stubs/godot_api_types.json`: `phungd gen-stubs --from-godot`（内部で `godot --headless --dump-extension-api` を実行）により自動生成される Godot 4 全クラス・全ユーティリティ関数・全グローバル定数の PHP スタブおよび軽量型キャッシュ。
-  - `stubs/godot_api_types.json` が存在する場合、`phungd` は自動で読み込み、外部 Godot API（`FileAccess::open()`, `Time::get_date_dict_from_system()`, `lerpf()`, `Vector2::$x` 等）の戻り値・プロパティ型も `@var` なしで自動推論する。
+- `stubs/godot_stubs_builtins.php` + `stubs/godot_stubs_classes_*.php` & `stubs/godot_api_types.json`: `phungd gen-stubs --from-godot`（内部で `godot --headless --dump-extension-api` を実行）により自動生成される Godot 4 全クラス・組み込み値型コンストラクタ＆定数・全ユーティリティ関数・全グローバル定数の PHP スタブおよび軽量型キャッシュ。
+  - Intelephense のデフォルトファイルサイズ上限（1 MB）を超えないよう約 550 KB 単位で自動分割出力し、再生成時に古い分割ファイル・旧 `godot_stubs.php` を自動クリーンアップする（`--single-file` で単一ファイル出力も選択可）。
+  - `stubs/godot_api_types.json` が存在する場合、`phungd` は自動で読み込み、組み込み値型一覧（`builtin_classes`）および外部 Godot API（`FileAccess::open()`, `Time::get_date_dict_from_system()`, `lerpf()`, `Vector2::$x` 等）の戻り値・プロパティ型も `@var` なしで自動推論する。
 
 ---
 
