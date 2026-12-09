@@ -174,9 +174,10 @@ static func clamp_hp(value: int) -> int:
 - `parent::foo()` → `super.foo()`
 - `self::CONST` / `self::$static_prop` / `self::method()` → `CONST` / `static_prop` / `method()`（他クラスは `Foo::$prop` → `Foo.prop`）
 - `$this->prop` / `$this->method()` → `self.prop` / `self.method()`
-- **Godot 組み込み値型（`Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array` 等）の `new` 構文:**
+- **Godot 組み込み値型（`Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array` 等）の `new` 構文 & ゼロコスト演算子メソッド:**
   - `new Vector2i(-1, 0)` → `Vector2i(-1, 0)`、`new Color('#8FD18E')` → `Color("#8FD18E")`（`.new()` を付けずに値型コンストラクタへ直接展開）
   - PHP 8.1+ の「New in Initializers」に準拠しているため、`public const array DIRS = [new Vector2i(-1, 0)];` やプロパティ初期値・デフォルト引数にも Intelephense エラーゼロで記述可能（従来の `Vector2i(-1, 0)` 関数形式も後方互換で動作）
+  - **演算子メソッド（Intelephense の演算子型エラー `P1006` 回避）:** PHP には演算子オーバーロードが無いため、組み込み値型には `->add($rhs)` / `->sub($rhs)` / `->mul($rhs)` / `->div($rhs)` / `->mod($rhs)` / `->neg()` をスタブ自動生成し、トランスパイル時に優先順位を保ってネイティブ演算子（`cur + dir`, `(cur + dir) * 2`, `-dir`）へゼロコスト展開します（`$cur->add($dir)->x` のように戻り値型も自動推論されます）
   - `Vector2::ZERO` / `Color::WHITE` 等の組み込み定数や、`JavaScriptBridge::eval(...)` のような PHP 予約語メソッド名にも対応
 - `&&` / `||` / `!` → `and` / `or` / `not`
 - `(int)` / `(float)` / `(bool)` / `(string)` → `int()` / `float()` / `bool()` / `str()`
@@ -255,6 +256,18 @@ class StageCell extends Node2D
     #[Preload('res://scenes/spark.tscn')]
     private const PackedScene SPARK_SCENE;
 
+    /** @var GDArray<Vector2i> */
+    #[Init([new Vector2i(-1, 0), new Vector2i(1, 0)])]
+    public const array DIRS = [];
+
+    /** @var Color */
+    #[Init(new Color('#E55353'))]
+    public const ERROR_COLOR = null;
+
+    #[Export]
+    #[Init(new Color('#8FD18E'))]
+    public Color $accent;
+
     #[Export]
     public int $cell_id = 0;
 
@@ -277,7 +290,11 @@ class_name StageCell
 extends Node2D
 
 const SPARK_SCENE: PackedScene = preload("res://scenes/spark.tscn")
+const DIRS: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(1, 0)]
+const ERROR_COLOR: Color = Color("#E55353")
 
+@export
+var accent: Color = Color("#8FD18E")
 @export
 var cell_id: int = 0
 @export_range(0, 100)

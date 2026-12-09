@@ -91,11 +91,17 @@ PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
 - `#[Rpc('any_peer', 'call_local')]` -> `@rpc("any_peer", "call_local")`
 - `#[Preload('res://scenes/cell.tscn')] private const PackedScene CELL_SCENE;`
   - ※ PHP の `const` に直接関数呼び出しは書けないため、Attribute で `const CELL_SCENE: PackedScene = preload("res://scenes/cell.tscn")` へ展開する。
+- `#[Init(expr)]`（`const`・プロパティ両対応）:
+  - PHP 8.1+ の仕様上、`class const` やプロパティ初期値には `new Vector2i(...)` / `new Color(...)` を直接書けない（`P1089`）が、Attribute 引数内であれば 100% 合法となる。
+  - `/** @var GDArray<Vector2i> */ #[Init([new Vector2i(-1, 0), new Vector2i(1, 0)])] public const array DIRS = [];` -> `const DIRS: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(1, 0)]`
+  - `/** @var Color */ #[Init(new Color('#E55353'))] public const ERROR_COLOR = null;` -> `const ERROR_COLOR: Color = Color("#E55353")`
+  - `#[Export] #[Init(new Color('#8FD18E'))] public Color $accent;` -> `@export\nvar accent: Color = Color("#8FD18E")`
 
 ### 4. 変数・演算子・式
 - `$this->foo` -> `self.foo`
 - `self::FOO` / `self::$prop` / `self::bar()` -> `FOO` / `prop` / `bar()`（他クラスの静的プロパティ `Foo::$bar` -> `Foo.bar`、可視性チェック・型推論対応）
-- **Godot 組み込み値型の `new` 構文:** `Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array`, `NodePath`, `StringName` 等の `builtin_classes` に対して `new Type(...)` を書くと `Type.new(...)` ではなく `Type(...)` へ展開する（PHP 8.1+ の `const` / プロパティ初期値 / デフォルト引数で有効。従来の関数形式 `Vector2(...)` も後方互換で維持）。通常エンジン/ユーザー クラスは従来どおり `ClassName.new(...)`。
+- **Godot 組み込み値型の `new` 構文 & ゼロコスト演算子メソッド:** `Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array`, `NodePath`, `StringName` 等の `builtin_classes` に対して `new Type(...)` を書くと `Type.new(...)` ではなく `Type(...)` へ展開する（PHP 8.1+ の `const` / プロパティ初期値 / デフォルト引数で有効。従来の関数形式 `Vector2(...)` も後方互換で維持）。通常エンジン/ユーザー クラスは従来どおり `ClassName.new(...)`。
+  - また、PHP にはユーザー定義型の演算子オーバーロードが無いため、`extension_api.json` の `builtin_classes[].operators` から `->add()` / `->sub()` / `->mul()` / `->div()` / `->mod()` / `->neg()` メソッドをスタブ自動生成し、レシーバが組み込み値型と確定している場合のみ優先順位括弧付きでネイティブ演算子（`+`, `-`, `*`, `/`, `%`, 単項 `-`）へゼロコスト展開する（PFA `$cur->add(?)` やパイプにも対応）。
 - **予約語メンバー名:** `JavaScriptBridge::eval(...)` や `$obj->match(...)` のように `::` / `->` の右辺に PHP 予約語が来るケースをメンバー名として許容（単体の `eval(...)` 文・式呼び出しの禁止は維持）。
 - `$var` -> `var`（`$` を除去。ローカル変数の初回代入時に自動で `var` 宣言を付与）
 - `->` -> `.`、`::` -> `.`

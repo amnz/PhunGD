@@ -757,7 +757,8 @@ fn generates_builtin_constructors_constants_and_split_stubs() {
                 "methods": [
                     { "name": "size", "return_type": "int", "is_static": false, "is_vararg": false },
                     { "name": "count", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "value", "type": "Vector2" }] },
-                    { "name": "resize", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "new_size", "type": "int" }] }
+                    { "name": "resize", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "new_size", "type": "int" }] },
+                    { "name": "to_byte_array", "return_type": "PackedByteArray", "is_static": false, "is_vararg": false }
                 ]
             }
         ],
@@ -782,15 +783,17 @@ fn generates_builtin_constructors_constants_and_split_stubs() {
         "public function __construct(PackedVector2Array|GDArray|array|null $from = null) {}"
     ));
 
-    // Builtin typed constants & enum constants
-    assert!(stubs.contains("public const Vector2i ZERO = new Vector2i();"));
-    assert!(stubs.contains("public const Vector2i LEFT = new Vector2i();"));
+    // Builtin typed constants (PHP-valid `/** @var Type */ public const NAME = null;`) & enum constants
+    assert!(stubs.contains("    /** @var Vector2i */\n    public const ZERO = null;"));
+    assert!(stubs.contains("    /** @var Vector2i */\n    public const LEFT = null;"));
     assert!(stubs.contains("public const int AXIS_X = 0;"));
-    assert!(stubs.contains("public const Color WHITE = new Color();"));
+    assert!(stubs.contains("    /** @var Color */\n    public const WHITE = null;"));
 
-    // Packed*Array skips GDArray methods including `count` to avoid signature mismatch, keeps `resize`
-    assert!(stubs.contains("public function resize(int $new_size): int {}"));
+    // Packed*Array gets @extends GDArray<Vector2>, inherits GDArray methods without redeclaring them, and keeps unique methods
+    assert!(stubs.contains("/** @extends GDArray<Vector2> */\nclass PackedVector2Array extends GDArray {"));
+    assert!(stubs.contains("public function to_byte_array(): PackedByteArray {}"));
     assert!(!stubs.contains("public function count("));
+    assert!(!stubs.contains("public function resize("));
 
     // TypeIndex roundtrip preserves `builtin_classes`
     let idx = api.to_type_index();
@@ -958,4 +961,253 @@ class TierDemo extends RefCounted
     assert!(gd.contains(
         "\t\tvar sign: String = (func():\n\t\t\tif x > 0:\n\t\t\t\treturn \"pos\"\n\t\t\telse:\n\t\t\t\treturn \"nonpos\"\n\t\t).call()\n"
     ));
+}
+
+#[test]
+fn transpiles_full_gdarray_and_gddictionary_methods() {
+    let src = r#"<?php
+class Solver extends RefCounted
+{
+    public function solve(GDArray $nb_list, GDArray $solution, GDArray $f_arr, GDArray $placed, GDDictionary $memo, int $n, int $idx): GDArray
+    {
+        $nb_list->sort();
+        $rc = $solution->resize($n);
+        $solution->fill(-1);
+        $f_arr->remove_at($idx);
+        $copy = $placed->duplicate();
+        $memo_copy = $memo->duplicate();
+        return $copy;
+    }
+}
+"#;
+    let gd = transpile(src).expect("GDArray/GDDictionary standard methods should transpile");
+    assert!(gd.contains("nb_list.sort()"));
+    assert!(gd.contains("var rc: int = solution.resize(n)"));
+    assert!(gd.contains("solution.fill(-1)"));
+    assert!(gd.contains("f_arr.remove_at(idx)"));
+    assert!(gd.contains("var copy: Array = placed.duplicate()"));
+    assert!(gd.contains("var memo_copy: Dictionary = memo.duplicate()"));
+
+    let phungd_stubs = include_str!("../../../stubs/phungd_stubs.php");
+    for expected in [
+        "public function sort(): void",
+        "public function resize(int $size): int",
+        "public function fill(mixed $value): void",
+        "public function remove_at(int $position): void",
+        "public function duplicate(bool $deep = false): static",
+        "public function sort_custom(callable $func): void",
+        "public function shuffle(): void",
+        "public function path_join(string $path): GDString",
+    ] {
+        assert!(
+            phungd_stubs.contains(expected),
+            "phungd_stubs.php missing: {expected}"
+        );
+    }
+}
+
+#[test]
+fn transpiles_gdscript_builtin_functions_and_stubs() {
+    let src = r#"<?php
+class Assets extends Node
+{
+    public ?Texture2D $tex = null;
+
+    public function _ready(): void
+    {
+        $this->tex = load('res://assets/mole.png');
+        $c = Color8(255, 128, 0);
+        $ch = char(65);
+        $n = len([1, 2, 3]);
+        $ok = type_exists('Node2D');
+        $rad = PI * 2.0;
+        $full = TAU;
+    }
+}
+"#;
+    let gd = transpile(src).expect("@GDScript built-ins should transpile cleanly");
+    assert!(gd.contains("self.tex = load(\"res://assets/mole.png\")"));
+    assert!(gd.contains("var c: Color = Color8(255, 128, 0)"));
+    assert!(gd.contains("var ch: String = char(65)"));
+    assert!(gd.contains("var n: int = len([1, 2, 3])"));
+    assert!(gd.contains("var ok: bool = type_exists(\"Node2D\")"));
+    assert!(gd.contains("var rad: float = PI * 2.0"));
+    assert!(gd.contains("var full: float = TAU"));
+
+    let phungd_stubs = include_str!("../../../stubs/phungd_stubs.php");
+    for expected in [
+        "function load(string $path): mixed",
+        "function preload(string $path): mixed",
+        "const PI = 3.141592653589793;",
+        "const TAU = 6.283185307179586;",
+        "function Color8(int $r8, int $g8, int $b8, int $a8 = 255): Color",
+        "function len(mixed $var): int",
+        "function char(int $char): string",
+        "function is_instance_of(mixed $value, mixed $type): bool",
+        "function type_exists(string|StringName $type): bool",
+        "function get_stack(): GDArray",
+        "function print_debug(mixed ...$args): void",
+    ] {
+        assert!(
+            phungd_stubs.contains(expected),
+            "phungd_stubs.php missing: {expected}"
+        );
+    }
+}
+
+#[test]
+fn transpiles_builtin_operator_methods_with_precedence_and_types() {
+    let src = r#"<?php
+class GridMath extends RefCounted
+{
+    public function add(int $a, int $b): int
+    {
+        return $a + $b;
+    }
+
+    public function compute(Vector2i $cur, Vector2i $dir, Vector2i $c, Vector2 $v, Color $col, Transform2D $xf): Vector2i
+    {
+        $nb = $cur->add($dir);
+        $prec1 = $cur->add($dir)->mul(2);
+        $prec2 = $cur->add($dir->mul(2));
+        $prec3 = $cur->sub($dir->sub($c));
+        $promoted = $cur->mul(0.5);
+        $rem = $cur->mod(3);
+        $inv = $dir->neg();
+        $neg_sum = $cur->add($dir)->neg();
+        $nx = $cur->add($dir)->x;
+        $norm = $v->mul(2.0)->normalized();
+        $tinted = $col->mul(0.5);
+        $transformed = $xf->mul($v);
+        $adder = $cur->add(?);
+        $piped = $dir |> $cur->add(?);
+        // Non-builtin receiver must remain a normal method call
+        $user_sum = $this->add(1, 2);
+        return $nb;
+    }
+}
+"#;
+    let gd = transpile(src).expect("builtin operator methods should transpile cleanly");
+    assert!(gd.contains("var nb: Vector2i = cur + dir"));
+    assert!(gd.contains("var prec1: Vector2i = (cur + dir) * 2"));
+    assert!(gd.contains("var prec2: Vector2i = cur + dir * 2"));
+    assert!(gd.contains("var prec3: Vector2i = cur - (dir - c)"));
+    assert!(gd.contains("var promoted: Vector2 = cur * 0.5"));
+    assert!(gd.contains("var rem: Vector2i = cur % 3"));
+    assert!(gd.contains("var inv: Vector2i = -dir"));
+    assert!(gd.contains("var neg_sum: Vector2i = -(cur + dir)"));
+    assert!(gd.contains("var nx = (cur + dir).x"));
+    assert!(gd.contains("var norm = (v * 2.0).normalized()"));
+    assert!(gd.contains("var tinted: Color = col * 0.5"));
+    assert!(gd.contains("var transformed: Vector2 = xf * v"));
+    assert!(gd.contains("var adder: Callable = (func(__p0): return cur + __p0)"));
+    assert!(gd.contains("var piped = cur + dir"));
+    assert!(gd.contains("var user_sum: int = self.add(1, 2)"));
+}
+
+#[test]
+fn generates_builtin_operator_stubs_from_extension_api() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [
+            {
+                "name": "Vector2i",
+                "constructors": [{ "index": 0 }],
+                "operators": [
+                    { "name": "unary-", "return_type": "Vector2i" },
+                    { "name": "+", "right_type": "Vector2i", "return_type": "Vector2i" },
+                    { "name": "-", "right_type": "Vector2i", "return_type": "Vector2i" },
+                    { "name": "*", "right_type": "int", "return_type": "Vector2i" },
+                    { "name": "*", "right_type": "float", "return_type": "Vector2" },
+                    { "name": "*", "right_type": "Vector2i", "return_type": "Vector2i" },
+                    { "name": "%", "right_type": "int", "return_type": "Vector2i" },
+                    { "name": "%", "right_type": "Vector2i", "return_type": "Vector2i" }
+                ],
+                "methods": []
+            },
+            {
+                "name": "Color",
+                "constructors": [{ "index": 0 }],
+                "operators": [
+                    { "name": "unary-", "return_type": "Color" },
+                    { "name": "+", "right_type": "Color", "return_type": "Color" },
+                    { "name": "*", "right_type": "float", "return_type": "Color" },
+                    { "name": "*", "right_type": "Color", "return_type": "Color" }
+                ],
+                "methods": []
+            }
+        ],
+        "classes": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+
+    assert!(stubs.contains("    public function add(Vector2i $rhs): Vector2i {}"));
+    assert!(stubs.contains("    public function sub(Vector2i $rhs): Vector2i {}"));
+    assert!(stubs.contains("    /** @return ($rhs is float ? Vector2 : Vector2i) */\n    public function mul(int|float|Vector2i $rhs): Vector2i|Vector2 {}"));
+    assert!(stubs.contains("    public function mod(int|Vector2i $rhs): Vector2i {}"));
+    assert!(stubs.contains("    public function neg(): Vector2i {}"));
+    assert!(stubs.contains("    public function add(Color $rhs): Color {}"));
+    assert!(stubs.contains("    public function mul(float|int|Color $rhs): Color {}"));
+    assert!(stubs.contains("    public function neg(): Color {}"));
+}
+
+#[test]
+fn transpiles_init_attribute_on_consts_and_properties() {
+    let src = r#"<?php
+class BoardView extends Control
+{
+    /** @var GDArray<Vector2i> */
+    #[Init([
+        new Vector2i(-1, 0),
+        new Vector2i(1, 0),
+        new Vector2i(0, -1),
+        new Vector2i(0, 1),
+    ])]
+    public const array DIRS = [];
+
+    #[Init([
+        new Color('#F6D67E'),
+        new Color('#C6B4E5'),
+    ])]
+    public const array PALETTE = [];
+
+    /** @var Color */
+    #[Init(new Color('#E55353'))]
+    public const ERROR_COLOR = null;
+
+    #[Init(new Color('#E03E3E'))]
+    public const INFERRED_COLOR = null;
+
+    #[Export]
+    #[Init(new Color('#8FD18E'))]
+    public Color $accent;
+
+    #[Init(new Vector2(10.0, 20.0))]
+    public static Vector2 $default_offset;
+
+    public function get_err(): Color
+    {
+        $c = self::ERROR_COLOR;
+        $c2 = self::INFERRED_COLOR;
+        return $c;
+    }
+}
+"#;
+    let gd = transpile(src).expect("#[Init(...)] on consts and properties should transpile cleanly");
+    assert!(gd.contains(
+        "const DIRS: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]"
+    ));
+    assert!(gd.contains("const PALETTE = [Color(\"#F6D67E\"), Color(\"#C6B4E5\")]"));
+    assert!(gd.contains("const ERROR_COLOR: Color = Color(\"#E55353\")"));
+    assert!(gd.contains("const INFERRED_COLOR: Color = Color(\"#E03E3E\")"));
+    assert!(gd.contains("@export\nvar accent: Color = Color(\"#8FD18E\")"));
+    assert!(gd.contains("static var default_offset: Vector2 = Vector2(10.0, 20.0)"));
+    assert!(gd.contains("var c: Color = ERROR_COLOR"));
+    assert!(gd.contains("var c2: Color = INFERRED_COLOR"));
+
+    // #[Init] without argument must fail
+    let bad = "<?php class A { #[Init] public const X = null; }";
+    assert!(transpile(bad).is_err());
 }

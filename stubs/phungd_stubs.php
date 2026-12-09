@@ -186,6 +186,18 @@ final class Preload
     }
 }
 
+/**
+ * Provides the GDScript initializer expression for a class constant or property when PHP forbids
+ * `new` expressions directly in constant/property initializers (PHP `P1089`).
+ */
+#[Attribute(Attribute::TARGET_CLASS_CONSTANT | Attribute::TARGET_PROPERTY)]
+final class Init
+{
+    public function __construct(public mixed $value)
+    {
+    }
+}
+
 // ============================================================================
 // PhunGD Helper Functions (Zero-Cost Compile-Time Macros)
 // ============================================================================
@@ -236,10 +248,86 @@ function npath(string $path): string
 
 /**
  * Transpiles to GDScript `preload("res://...")`.
+ * Returns `mixed` so it can be assigned to any Resource subclass (Texture2D, PackedScene, etc.) without IDE type errors.
  */
-function preload(string $path): Resource
+function preload(string $path): mixed
 {
-    return new Resource();
+    return null;
+}
+
+// ============================================================================
+// @GDScript Built-in Constants & Functions (not exported in extension_api.json)
+// ============================================================================
+
+const PI = 3.141592653589793;
+const TAU = 6.283185307179586;
+
+/**
+ * Loads a resource from the filesystem located at `$path` (GDScript `@GDScript.load`).
+ * Returns `mixed` so it can be assigned to any Resource subclass (Texture2D, PackedScene, AudioStream, etc.) without IDE type errors.
+ */
+function load(string $path): mixed
+{
+    return null;
+}
+
+function len(mixed $var): int
+{
+    return 0;
+}
+
+function char(int $char): string
+{
+    return '';
+}
+
+function is_instance_of(mixed $value, mixed $type): bool
+{
+    return false;
+}
+
+function type_exists(string|StringName $type): bool
+{
+    return false;
+}
+
+function Color8(int $r8, int $g8, int $b8, int $a8 = 255): Color
+{
+    return new Color();
+}
+
+/**
+ * @return GDArray<GDDictionary<string, mixed>>
+ */
+function get_stack(): GDArray
+{
+    return new GDArray();
+}
+
+function print_stack(): void
+{
+}
+
+function print_debug(mixed ...$args): void
+{
+}
+
+function dict_to_inst(GDDictionary|array $dictionary): ?GDObject
+{
+    return null;
+}
+
+/**
+ * @return GDDictionary<string, mixed>
+ */
+function inst_to_dict(GDObject $instance): GDDictionary
+{
+    return new GDDictionary();
+}
+
+function convert(mixed $what, int $type): mixed
+{
+    return $what;
 }
 
 /**
@@ -285,6 +373,40 @@ function str(mixed $value): GDString
  */
 class GDString
 {
+    public function __construct(string $from = '')
+    {
+    }
+
+    public function casecmp_to(string $to): int
+    {
+        return 0;
+    }
+
+    public function nocasecmp_to(string $to): int
+    {
+        return 0;
+    }
+
+    public function naturalcasecmp_to(string $to): int
+    {
+        return 0;
+    }
+
+    public function naturalnocasecmp_to(string $to): int
+    {
+        return 0;
+    }
+
+    public function filecasecmp_to(string $to): int
+    {
+        return 0;
+    }
+
+    public function filenocasecmp_to(string $to): int
+    {
+        return 0;
+    }
+
     public function begins_with(string $text): bool
     {
         return false;
@@ -293,6 +415,31 @@ class GDString
     public function ends_with(string $text): bool
     {
         return false;
+    }
+
+    public function is_subsequence_of(string $text): bool
+    {
+        return false;
+    }
+
+    public function is_subsequence_ofn(string $text): bool
+    {
+        return false;
+    }
+
+    public function bigrams(): PackedStringArray
+    {
+        return new PackedStringArray();
+    }
+
+    public function similarity(string $text): float
+    {
+        return 0.0;
+    }
+
+    public function format(mixed $values, string $placeholder = '{_}'): GDString
+    {
+        return new GDString();
     }
 
     public function contains(string $what): bool
@@ -315,6 +462,21 @@ class GDString
         return 0;
     }
 
+    public function get_slice(string $delimiter, int $slice): GDString
+    {
+        return new GDString();
+    }
+
+    public function get_slicec(int $delimiter, int $slice): GDString
+    {
+        return new GDString();
+    }
+
+    public function get_slice_count(string $delimiter): int
+    {
+        return 0;
+    }
+
     public function split(string $delimiter = '', bool $allow_empty = true, int $maxsplit = 0): PackedStringArray
     {
         return new PackedStringArray();
@@ -325,12 +487,27 @@ class GDString
         return new PackedStringArray();
     }
 
+    public function split_floats(string $delimiter, bool $allow_empty = true): PackedFloat64Array
+    {
+        return new PackedFloat64Array();
+    }
+
     public function strip_edges(bool $left = true, bool $right = true): GDString
     {
         return new GDString();
     }
 
     public function strip_escapes(): GDString
+    {
+        return new GDString();
+    }
+
+    public function lstrip(string $chars): GDString
+    {
+        return new GDString();
+    }
+
+    public function rstrip(string $chars): GDString
     {
         return new GDString();
     }
@@ -355,6 +532,31 @@ class GDString
         return new GDString();
     }
 
+    public function capitalize(): GDString
+    {
+        return new GDString();
+    }
+
+    public function to_camel_case(): GDString
+    {
+        return new GDString();
+    }
+
+    public function to_pascal_case(): GDString
+    {
+        return new GDString();
+    }
+
+    public function to_snake_case(): GDString
+    {
+        return new GDString();
+    }
+
+    public function to_kebab_case(): GDString
+    {
+        return new GDString();
+    }
+
     public function to_int(): int
     {
         return 0;
@@ -365,12 +567,57 @@ class GDString
         return 0.0;
     }
 
+    public function hex_to_int(): int
+    {
+        return 0;
+    }
+
+    public function bin_to_int(): int
+    {
+        return 0;
+    }
+
     public function replace(string $what, string $forwhat): GDString
     {
         return new GDString();
     }
 
     public function replacen(string $what, string $forwhat): GDString
+    {
+        return new GDString();
+    }
+
+    public function replace_char(int $key, int $with): GDString
+    {
+        return new GDString();
+    }
+
+    public function replace_chars(string $keys, int $with): GDString
+    {
+        return new GDString();
+    }
+
+    public function remove_char(int $what): GDString
+    {
+        return new GDString();
+    }
+
+    public function remove_chars(string $chars): GDString
+    {
+        return new GDString();
+    }
+
+    public function reverse(): GDString
+    {
+        return new GDString();
+    }
+
+    public function insert(int $position, string $what): GDString
+    {
+        return new GDString();
+    }
+
+    public function erase(int $position, int $chars = 1): GDString
     {
         return new GDString();
     }
@@ -395,9 +642,39 @@ class GDString
         return -1;
     }
 
+    public function findn(string $what, int $from = 0): int
+    {
+        return -1;
+    }
+
+    public function count(string $what, int $from = 0, int $to = 0): int
+    {
+        return 0;
+    }
+
+    public function countn(string $what, int $from = 0, int $to = 0): int
+    {
+        return 0;
+    }
+
     public function rfind(string $what, int $from = -1): int
     {
         return -1;
+    }
+
+    public function rfindn(string $what, int $from = -1): int
+    {
+        return -1;
+    }
+
+    public function match(string $expr): bool
+    {
+        return false;
+    }
+
+    public function matchn(string $expr): bool
+    {
+        return false;
     }
 
     public function pad_zeros(int $digits): GDString
@@ -433,6 +710,256 @@ class GDString
         return new GDString();
     }
 
+    public function get_extension(): GDString
+    {
+        return new GDString();
+    }
+
+    public function get_basename(): GDString
+    {
+        return new GDString();
+    }
+
+    public function path_join(string $path): GDString
+    {
+        return new GDString();
+    }
+
+    public function is_absolute_path(): bool
+    {
+        return false;
+    }
+
+    public function is_relative_path(): bool
+    {
+        return false;
+    }
+
+    public function simplify_path(): GDString
+    {
+        return new GDString();
+    }
+
+    public function get_base_dir(): GDString
+    {
+        return new GDString();
+    }
+
+    public function get_file(): GDString
+    {
+        return new GDString();
+    }
+
+    public function unicode_at(int $at): int
+    {
+        return 0;
+    }
+
+    public function indent(string $prefix): GDString
+    {
+        return new GDString();
+    }
+
+    public function dedent(): GDString
+    {
+        return new GDString();
+    }
+
+    public function hash(): int
+    {
+        return 0;
+    }
+
+    public function md5_text(): GDString
+    {
+        return new GDString();
+    }
+
+    public function sha1_text(): GDString
+    {
+        return new GDString();
+    }
+
+    public function sha256_text(): GDString
+    {
+        return new GDString();
+    }
+
+    public function md5_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function sha1_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function sha256_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function xml_escape(bool $escape_quotes = false): GDString
+    {
+        return new GDString();
+    }
+
+    public function xml_unescape(): GDString
+    {
+        return new GDString();
+    }
+
+    public function uri_encode(): GDString
+    {
+        return new GDString();
+    }
+
+    public function uri_decode(): GDString
+    {
+        return new GDString();
+    }
+
+    public function uri_file_decode(): GDString
+    {
+        return new GDString();
+    }
+
+    public function c_escape(): GDString
+    {
+        return new GDString();
+    }
+
+    public function c_unescape(): GDString
+    {
+        return new GDString();
+    }
+
+    public function json_escape(): GDString
+    {
+        return new GDString();
+    }
+
+    public function validate_node_name(): GDString
+    {
+        return new GDString();
+    }
+
+    public function validate_filename(): GDString
+    {
+        return new GDString();
+    }
+
+    public function is_valid_ascii_identifier(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_unicode_identifier(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_identifier(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_int(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_float(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_hex_number(bool $with_prefix = false): bool
+    {
+        return false;
+    }
+
+    public function is_valid_html_color(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_ip_address(): bool
+    {
+        return false;
+    }
+
+    public function is_valid_filename(): bool
+    {
+        return false;
+    }
+
+    public function to_ascii_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function to_utf8_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function to_utf16_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function to_utf32_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function to_wchar_buffer(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function to_multibyte_char_buffer(string $encoding = ''): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public function hex_decode(): PackedByteArray
+    {
+        return new PackedByteArray();
+    }
+
+    public static function num_scientific(float|int $number): GDString
+    {
+        return new GDString();
+    }
+
+    public static function num(float|int $number, int $decimals = -1): GDString
+    {
+        return new GDString();
+    }
+
+    public static function num_int64(int $number, int $base = 10, bool $capitalize_hex = false): GDString
+    {
+        return new GDString();
+    }
+
+    public static function num_uint64(int $number, int $base = 10, bool $capitalize_hex = false): GDString
+    {
+        return new GDString();
+    }
+
+    public static function chr(int $code): GDString
+    {
+        return new GDString();
+    }
+
+    public static function humanize_size(int $size): GDString
+    {
+        return new GDString();
+    }
+
     public function __toString(): string
     {
         return '';
@@ -452,6 +979,10 @@ class GDString
  */
 class GDArray implements ArrayAccess, IteratorAggregate
 {
+    public function __construct(GDArray|array|null $from = null)
+    {
+    }
+
     public function is_empty(): bool
     {
         return true;
@@ -462,11 +993,150 @@ class GDArray implements ArrayAccess, IteratorAggregate
         return 0;
     }
 
+    public function clear(): void
+    {
+    }
+
+    public function hash(): int
+    {
+        return 0;
+    }
+
+    /**
+     * @param GDArray<T>|array<int, T> $array
+     */
+    public function assign(GDArray|array $array): void
+    {
+    }
+
+    /**
+     * @return T
+     */
+    public function get(int $index): mixed
+    {
+        return null;
+    }
+
+    /**
+     * @param T $value
+     */
+    public function set(int $index, mixed $value): void
+    {
+    }
+
+    /**
+     * @param T $value
+     */
+    public function push_back(mixed $value): void
+    {
+    }
+
+    /**
+     * @param T $value
+     */
+    public function push_front(mixed $value): void
+    {
+    }
+
     /**
      * @param T $value
      */
     public function append(mixed $value): void
     {
+    }
+
+    /**
+     * @param GDArray<T>|array<int, T> $array
+     */
+    public function append_array(GDArray|array $array): void
+    {
+    }
+
+    public function resize(int $size): int
+    {
+        return 0;
+    }
+
+    /**
+     * @param T $value
+     */
+    public function insert(int $position, mixed $value): int
+    {
+        return 0;
+    }
+
+    public function remove_at(int $position): void
+    {
+    }
+
+    /**
+     * @param T $value
+     */
+    public function fill(mixed $value): void
+    {
+    }
+
+    /**
+     * @param T $value
+     */
+    public function erase(mixed $value): void
+    {
+    }
+
+    /**
+     * @return T|null
+     */
+    public function front(): mixed
+    {
+        return null;
+    }
+
+    /**
+     * @return T|null
+     */
+    public function back(): mixed
+    {
+        return null;
+    }
+
+    /**
+     * @return T|null
+     */
+    public function pick_random(): mixed
+    {
+        return null;
+    }
+
+    /**
+     * @param T $what
+     */
+    public function find(mixed $what, int $from = 0): int
+    {
+        return -1;
+    }
+
+    /**
+     * @param callable(T): bool $method
+     */
+    public function find_custom(callable $method, int $from = 0): int
+    {
+        return -1;
+    }
+
+    /**
+     * @param T $what
+     */
+    public function rfind(mixed $what, int $from = -1): int
+    {
+        return -1;
+    }
+
+    /**
+     * @param callable(T): bool $method
+     */
+    public function rfind_custom(callable $method, int $from = -1): int
+    {
+        return -1;
     }
 
     /**
@@ -486,6 +1156,14 @@ class GDArray implements ArrayAccess, IteratorAggregate
     }
 
     /**
+     * @return T|null
+     */
+    public function pop_at(int $position): mixed
+    {
+        return null;
+    }
+
+    /**
      * @param T $value
      */
     public function has(mixed $value): bool
@@ -493,13 +1171,73 @@ class GDArray implements ArrayAccess, IteratorAggregate
         return false;
     }
 
+    public function sort(): void
+    {
+    }
+
+    /**
+     * @param callable(T, T): bool $func
+     */
+    public function sort_custom(callable $func): void
+    {
+    }
+
+    public function shuffle(): void
+    {
+    }
+
+    /**
+     * @param T $value
+     */
+    public function bsearch(mixed $value, bool $before = true): int
+    {
+        return 0;
+    }
+
+    /**
+     * @param T $value
+     * @param callable(T, T): bool $func
+     */
+    public function bsearch_custom(mixed $value, callable $func, bool $before = true): int
+    {
+        return 0;
+    }
+
+    public function reverse(): void
+    {
+    }
+
+    /**
+     * @return static
+     */
+    public function duplicate(bool $deep = false): static
+    {
+        return $this;
+    }
+
+    /**
+     * @return static
+     */
+    public function duplicate_deep(int $deep_subresources_mode = 1): static
+    {
+        return $this;
+    }
+
+    /**
+     * @return static
+     */
+    public function slice(int $begin, int $end = 2147483647, int $step = 1, bool $deep = false): static
+    {
+        return $this;
+    }
+
     /**
      * @param callable(T): bool $fn
-     * @return GDArray<T>
+     * @return static
      */
-    public function filter(callable $fn): GDArray
+    public function filter(callable $fn): static
     {
-        return new GDArray();
+        return $this;
     }
 
     /**
@@ -537,6 +1275,56 @@ class GDArray implements ArrayAccess, IteratorAggregate
     public function reduce(callable $fn, mixed $accum = null): mixed
     {
         return $accum;
+    }
+
+    /**
+     * @return T|null
+     */
+    public function max(): mixed
+    {
+        return null;
+    }
+
+    /**
+     * @return T|null
+     */
+    public function min(): mixed
+    {
+        return null;
+    }
+
+    public function is_typed(): bool
+    {
+        return false;
+    }
+
+    public function is_same_typed(GDArray|array $array): bool
+    {
+        return false;
+    }
+
+    public function get_typed_builtin(): int
+    {
+        return 0;
+    }
+
+    public function get_typed_class_name(): string
+    {
+        return '';
+    }
+
+    public function get_typed_script(): mixed
+    {
+        return null;
+    }
+
+    public function make_read_only(): void
+    {
+    }
+
+    public function is_read_only(): bool
+    {
+        return false;
     }
 
     public function sum(): float
@@ -626,6 +1414,10 @@ class GDArray implements ArrayAccess, IteratorAggregate
  */
 class GDDictionary implements ArrayAccess, IteratorAggregate
 {
+    public function __construct(GDDictionary|array|null $from = null)
+    {
+    }
+
     public function is_empty(): bool
     {
         return true;
@@ -634,6 +1426,37 @@ class GDDictionary implements ArrayAccess, IteratorAggregate
     public function size(): int
     {
         return 0;
+    }
+
+    public function clear(): void
+    {
+    }
+
+    /**
+     * @param GDDictionary<K, V>|array<K, V> $dictionary
+     */
+    public function assign(GDDictionary|array $dictionary): void
+    {
+    }
+
+    public function sort(): void
+    {
+    }
+
+    /**
+     * @param GDDictionary<K, V>|array<K, V> $dictionary
+     */
+    public function merge(GDDictionary|array $dictionary, bool $overwrite = false): void
+    {
+    }
+
+    /**
+     * @param GDDictionary<K, V>|array<K, V> $dictionary
+     * @return static
+     */
+    public function merged(GDDictionary|array $dictionary, bool $overwrite = false): static
+    {
+        return $this;
     }
 
     /**
@@ -645,6 +1468,23 @@ class GDDictionary implements ArrayAccess, IteratorAggregate
     }
 
     /**
+     * @param GDArray<K>|array<int, K> $keys
+     */
+    public function has_all(GDArray|array $keys): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param V $value
+     * @return K|null
+     */
+    public function find_key(mixed $value): mixed
+    {
+        return null;
+    }
+
+    /**
      * @param K $key
      * @param V $default
      * @return V
@@ -652,6 +1492,25 @@ class GDDictionary implements ArrayAccess, IteratorAggregate
     public function get(mixed $key, mixed $default = null): mixed
     {
         return $default;
+    }
+
+    /**
+     * @param K $key
+     * @param V $default
+     * @return V
+     */
+    public function get_or_add(mixed $key, mixed $default = null): mixed
+    {
+        return $default;
+    }
+
+    /**
+     * @param K $key
+     * @param V $value
+     */
+    public function set(mixed $key, mixed $value): bool
+    {
+        return true;
     }
 
     /**
@@ -675,8 +1534,99 @@ class GDDictionary implements ArrayAccess, IteratorAggregate
         return false;
     }
 
-    public function clear(): void
+    public function hash(): int
     {
+        return 0;
+    }
+
+    /**
+     * @return static
+     */
+    public function duplicate(bool $deep = false): static
+    {
+        return $this;
+    }
+
+    /**
+     * @return static
+     */
+    public function duplicate_deep(int $deep_subresources_mode = 1): static
+    {
+        return $this;
+    }
+
+    public function is_typed(): bool
+    {
+        return false;
+    }
+
+    public function is_typed_key(): bool
+    {
+        return false;
+    }
+
+    public function is_typed_value(): bool
+    {
+        return false;
+    }
+
+    public function is_same_typed(GDDictionary|array $dictionary): bool
+    {
+        return false;
+    }
+
+    public function is_same_typed_key(GDDictionary|array $dictionary): bool
+    {
+        return false;
+    }
+
+    public function is_same_typed_value(GDDictionary|array $dictionary): bool
+    {
+        return false;
+    }
+
+    public function get_typed_key_builtin(): int
+    {
+        return 0;
+    }
+
+    public function get_typed_value_builtin(): int
+    {
+        return 0;
+    }
+
+    public function get_typed_key_class_name(): string
+    {
+        return '';
+    }
+
+    public function get_typed_value_class_name(): string
+    {
+        return '';
+    }
+
+    public function get_typed_key_script(): mixed
+    {
+        return null;
+    }
+
+    public function get_typed_value_script(): mixed
+    {
+        return null;
+    }
+
+    public function make_read_only(): void
+    {
+    }
+
+    public function is_read_only(): bool
+    {
+        return false;
+    }
+
+    public function recursive_equal(GDDictionary|array $dictionary, int $recursion_count): bool
+    {
+        return false;
     }
 
     public function offsetExists(mixed $offset): bool
