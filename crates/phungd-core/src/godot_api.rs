@@ -650,8 +650,16 @@ impl GodotApi {
 
         for (cn, ct) in &cls.typed_constants {
             if is_valid_php_ident(cn) {
-                if let Some((php_ty, init)) = format_php_typed_const(ct) {
-                    out.push_str(&format!("    public const {php_ty} {cn} = {init};\n"));
+                if let Some((php_ty, init, use_doc_type)) = format_php_typed_const(ct) {
+                    if use_doc_type {
+                        // PHP forbids `new ...` in class constant initializers (P1089);
+                        // use `/** @var Type */ public const NAME = null;` just like phpstorm-stubs.
+                        out.push_str(&format!(
+                            "    /** @var {php_ty} */\n    public const {cn} = {init};\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("    public const {php_ty} {cn} = {init};\n"));
+                    }
                 }
             }
         }
@@ -1262,15 +1270,15 @@ fn write_builtin_operator_stubs(
     }
 }
 
-fn format_php_typed_const(godot_ty: &str) -> Option<(String, String)> {
+fn format_php_typed_const(godot_ty: &str) -> Option<(String, String, bool)> {
     match godot_ty {
-        "int" => Some(("int".to_string(), "0".to_string())),
-        "float" => Some(("float".to_string(), "0.0".to_string())),
-        "bool" => Some(("bool".to_string(), "false".to_string())),
-        "String" => Some(("string".to_string(), "''".to_string())),
+        "int" => Some(("int".to_string(), "0".to_string(), false)),
+        "float" => Some(("float".to_string(), "0.0".to_string(), false)),
+        "bool" => Some(("bool".to_string(), "false".to_string(), false)),
+        "String" => Some(("string".to_string(), "''".to_string(), false)),
         other if is_valid_php_ident(other) && !is_skipped_builtin_class(other) => {
             let cls = php_class_name(other);
-            Some((cls.to_string(), format!("new {cls}()")))
+            Some((cls.to_string(), "null".to_string(), true))
         }
         _ => None,
     }

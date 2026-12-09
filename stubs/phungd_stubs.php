@@ -186,6 +186,18 @@ final class Preload
     }
 }
 
+/**
+ * Provides the GDScript initializer expression for a class constant or property when PHP forbids
+ * `new` expressions directly in constant/property initializers (PHP `P1089`).
+ */
+#[Attribute(Attribute::TARGET_CLASS_CONSTANT | Attribute::TARGET_PROPERTY)]
+final class Init
+{
+    public function __construct(public mixed $value)
+    {
+    }
+}
+
 // ============================================================================
 // PhunGD Helper Functions (Zero-Cost Compile-Time Macros)
 // ============================================================================

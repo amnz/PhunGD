@@ -91,6 +91,11 @@ PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
 - `#[Rpc('any_peer', 'call_local')]` -> `@rpc("any_peer", "call_local")`
 - `#[Preload('res://scenes/cell.tscn')] private const PackedScene CELL_SCENE;`
   - ※ PHP の `const` に直接関数呼び出しは書けないため、Attribute で `const CELL_SCENE: PackedScene = preload("res://scenes/cell.tscn")` へ展開する。
+- `#[Init(expr)]`（`const`・プロパティ両対応）:
+  - PHP 8.1+ の仕様上、`class const` やプロパティ初期値には `new Vector2i(...)` / `new Color(...)` を直接書けない（`P1089`）が、Attribute 引数内であれば 100% 合法となる。
+  - `/** @var GDArray<Vector2i> */ #[Init([new Vector2i(-1, 0), new Vector2i(1, 0)])] public const array DIRS = [];` -> `const DIRS: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(1, 0)]`
+  - `/** @var Color */ #[Init(new Color('#E55353'))] public const ERROR_COLOR = null;` -> `const ERROR_COLOR: Color = Color("#E55353")`
+  - `#[Export] #[Init(new Color('#8FD18E'))] public Color $accent;` -> `@export\nvar accent: Color = Color("#8FD18E")`
 
 ### 4. 変数・演算子・式
 - `$this->foo` -> `self.foo`

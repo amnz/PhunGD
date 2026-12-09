@@ -256,6 +256,18 @@ class StageCell extends Node2D
     #[Preload('res://scenes/spark.tscn')]
     private const PackedScene SPARK_SCENE;
 
+    /** @var GDArray<Vector2i> */
+    #[Init([new Vector2i(-1, 0), new Vector2i(1, 0)])]
+    public const array DIRS = [];
+
+    /** @var Color */
+    #[Init(new Color('#E55353'))]
+    public const ERROR_COLOR = null;
+
+    #[Export]
+    #[Init(new Color('#8FD18E'))]
+    public Color $accent;
+
     #[Export]
     public int $cell_id = 0;
 
@@ -278,7 +290,11 @@ class_name StageCell
 extends Node2D
 
 const SPARK_SCENE: PackedScene = preload("res://scenes/spark.tscn")
+const DIRS: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(1, 0)]
+const ERROR_COLOR: Color = Color("#E55353")
 
+@export
+var accent: Color = Color("#8FD18E")
 @export
 var cell_id: int = 0
 @export_range(0, 100)
