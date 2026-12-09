@@ -783,11 +783,11 @@ fn generates_builtin_constructors_constants_and_split_stubs() {
         "public function __construct(PackedVector2Array|GDArray|array|null $from = null) {}"
     ));
 
-    // Builtin typed constants & enum constants
-    assert!(stubs.contains("public const Vector2i ZERO = new Vector2i();"));
-    assert!(stubs.contains("public const Vector2i LEFT = new Vector2i();"));
+    // Builtin typed constants (PHP-valid `/** @var Type */ public const NAME = null;`) & enum constants
+    assert!(stubs.contains("    /** @var Vector2i */\n    public const ZERO = null;"));
+    assert!(stubs.contains("    /** @var Vector2i */\n    public const LEFT = null;"));
     assert!(stubs.contains("public const int AXIS_X = 0;"));
-    assert!(stubs.contains("public const Color WHITE = new Color();"));
+    assert!(stubs.contains("    /** @var Color */\n    public const WHITE = null;"));
 
     // Packed*Array gets @extends GDArray<Vector2>, inherits GDArray methods without redeclaring them, and keeps unique methods
     assert!(stubs.contains("/** @extends GDArray<Vector2> */\nclass PackedVector2Array extends GDArray {"));
@@ -1151,4 +1151,63 @@ fn generates_builtin_operator_stubs_from_extension_api() {
     assert!(stubs.contains("    public function add(Color $rhs): Color {}"));
     assert!(stubs.contains("    public function mul(float|int|Color $rhs): Color {}"));
     assert!(stubs.contains("    public function neg(): Color {}"));
+}
+
+#[test]
+fn transpiles_init_attribute_on_consts_and_properties() {
+    let src = r#"<?php
+class BoardView extends Control
+{
+    /** @var GDArray<Vector2i> */
+    #[Init([
+        new Vector2i(-1, 0),
+        new Vector2i(1, 0),
+        new Vector2i(0, -1),
+        new Vector2i(0, 1),
+    ])]
+    public const array DIRS = [];
+
+    #[Init([
+        new Color('#F6D67E'),
+        new Color('#C6B4E5'),
+    ])]
+    public const array PALETTE = [];
+
+    /** @var Color */
+    #[Init(new Color('#E55353'))]
+    public const ERROR_COLOR = null;
+
+    #[Init(new Color('#E03E3E'))]
+    public const INFERRED_COLOR = null;
+
+    #[Export]
+    #[Init(new Color('#8FD18E'))]
+    public Color $accent;
+
+    #[Init(new Vector2(10.0, 20.0))]
+    public static Vector2 $default_offset;
+
+    public function get_err(): Color
+    {
+        $c = self::ERROR_COLOR;
+        $c2 = self::INFERRED_COLOR;
+        return $c;
+    }
+}
+"#;
+    let gd = transpile(src).expect("#[Init(...)] on consts and properties should transpile cleanly");
+    assert!(gd.contains(
+        "const DIRS: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(1, 0), Vector2i(0, -1), Vector2i(0, 1)]"
+    ));
+    assert!(gd.contains("const PALETTE = [Color(\"#F6D67E\"), Color(\"#C6B4E5\")]"));
+    assert!(gd.contains("const ERROR_COLOR: Color = Color(\"#E55353\")"));
+    assert!(gd.contains("const INFERRED_COLOR: Color = Color(\"#E03E3E\")"));
+    assert!(gd.contains("@export\nvar accent: Color = Color(\"#8FD18E\")"));
+    assert!(gd.contains("static var default_offset: Vector2 = Vector2(10.0, 20.0)"));
+    assert!(gd.contains("var c: Color = ERROR_COLOR"));
+    assert!(gd.contains("var c2: Color = INFERRED_COLOR"));
+
+    // #[Init] without argument must fail
+    let bad = "<?php class A { #[Init] public const X = null; }";
+    assert!(transpile(bad).is_err());
 }

@@ -381,11 +381,17 @@ impl Codegen {
         for member in &class.members {
             match member {
                 ClassMember::Const(c) => {
+                    let init_expr = c
+                        .attributes
+                        .iter()
+                        .find(|a| a.name == "Init")
+                        .and_then(|a| a.args.first())
+                        .or(c.value.as_ref());
                     let ty = resolve_member_type(
                         c.ty.as_ref(),
                         c.doc.as_ref().and_then(|d| d.find_var(&c.name)),
                     )
-                    .or_else(|| c.value.as_ref().and_then(|v| self.infer_expr_type(v)));
+                    .or_else(|| init_expr.and_then(|v| self.infer_expr_type(v)));
                     if let Some(t) = ty {
                         self.const_types.insert(c.name.clone(), t);
                     }
@@ -549,10 +555,16 @@ impl Codegen {
     }
 
     fn emit_const(&mut self, c: &ConstDecl) -> Result<(), TranspileError> {
+        let init_attr = c.attributes.iter().find(|a| a.name == "Init");
         let resolved_ty = resolve_member_type(
             c.ty.as_ref(),
             c.doc.as_ref().and_then(|d| d.find_var(&c.name)),
-        );
+        )
+        .or_else(|| {
+            init_attr
+                .and_then(|a| a.args.first())
+                .and_then(|v| self.infer_expr_type(v))
+        });
         let type_ann = resolved_ty
             .as_ref()
             .and_then(|t| render_gd_type(t, &self.symbols))
@@ -573,13 +585,27 @@ impl Codegen {
             return Ok(());
         }
 
+        // Check for #[Init(expr)] — allows `new Vector2i(...)` / `new Color(...)` in PHP-valid consts
+        if let Some(attr) = init_attr {
+            let Some(val_expr) = attr.args.first() else {
+                return Err(TranspileError::codegen(
+                    "#[Init] requires an initializer expression argument",
+                    Some(attr.span),
+                ));
+            };
+            let rendered = self.render_expr_multiline(val_expr, resolved_ty.as_ref(), 0)?;
+            self.out
+                .push_str(&format!("const {}{type_ann} = {rendered}\n", c.name));
+            return Ok(());
+        }
+
         if let Some(val) = &c.value {
-            let rendered = self.render_expr(val, resolved_ty.as_ref())?;
+            let rendered = self.render_expr_multiline(val, resolved_ty.as_ref(), 0)?;
             self.out
                 .push_str(&format!("const {}{type_ann} = {rendered}\n", c.name));
         } else {
             return Err(TranspileError::codegen(
-                format!("Constant `{}` must have a value or #[Preload] attribute", c.name),
+                format!("Constant `{}` must have a value, #[Init], or #[Preload] attribute", c.name),
                 Some(c.span),
             ));
         }
@@ -589,9 +615,19 @@ impl Codegen {
     fn emit_property(&mut self, p: &PropertyDecl) -> Result<(), TranspileError> {
         check_gd_reserved(&p.name, p.span)?;
         let mut onready_expr: Option<String> = None;
+        let mut init_attr_expr: Option<&Expr> = None;
 
         for attr in &p.attributes {
             match attr.name.as_str() {
+                "Init" => {
+                    let Some(expr) = attr.args.first() else {
+                        return Err(TranspileError::codegen(
+                            "#[Init] requires an initializer expression argument",
+                            Some(attr.span),
+                        ));
+                    };
+                    init_attr_expr = Some(expr);
+                }
                 "Export" => {
                     self.out.push_str("@export\n");
                 }
@@ -657,6 +693,9 @@ impl Codegen {
 
         if let Some(init) = onready_expr {
             self.out.push_str(&format!(" = {init}"));
+        } else if let Some(init_expr) = init_attr_expr {
+            let rendered = self.render_expr_multiline(init_expr, resolved_ty.as_ref(), 0)?;
+            self.out.push_str(&format!(" = {rendered}"));
         } else if let Some(default) = &p.default {
             let rendered = self.render_expr_multiline(default, resolved_ty.as_ref(), 0)?;
             self.out.push_str(&format!(" = {rendered}"));
