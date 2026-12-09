@@ -595,6 +595,11 @@ impl GodotApi {
         class_props_map: &HashMap<&str, HashSet<&str>>,
     ) {
         let cname = php_class_name(&cls.name);
+        if cls.is_builtin && cls.inherits.as_deref() == Some("GDArray") {
+            if let Some(elem) = packed_array_elem_type(&cls.name) {
+                out.push_str(&format!("/** @extends GDArray<{elem}> */\n"));
+            }
+        }
         if let Some(ref parent) = cls.inherits {
             let pname = php_class_name(parent);
             out.push_str(&format!("class {cname} extends {pname} {{\n"));
@@ -1213,20 +1218,72 @@ fn collect_php_ctor_type_atoms(godot_ty: &str) -> Option<Vec<String>> {
     }
 }
 
+fn packed_array_elem_type(name: &str) -> Option<&'static str> {
+    match name {
+        "PackedByteArray" | "PackedInt32Array" | "PackedInt64Array" => Some("int"),
+        "PackedFloat32Array" | "PackedFloat64Array" => Some("float"),
+        "PackedStringArray" => Some("string"),
+        "PackedVector2Array" => Some("Vector2"),
+        "PackedVector3Array" => Some("Vector3"),
+        "PackedVector4Array" => Some("Vector4"),
+        "PackedColorArray" => Some("Color"),
+        _ => None,
+    }
+}
+
 fn is_gd_array_stub_method(name: &str) -> bool {
     matches!(
         name,
         "is_empty"
             | "size"
+            | "clear"
+            | "hash"
+            | "assign"
+            | "get"
+            | "set"
+            | "push_back"
+            | "push_front"
             | "append"
+            | "append_array"
+            | "resize"
+            | "insert"
+            | "remove_at"
+            | "fill"
+            | "erase"
+            | "front"
+            | "back"
+            | "pick_random"
+            | "find"
+            | "find_custom"
+            | "rfind"
+            | "rfind_custom"
             | "pop_front"
             | "pop_back"
+            | "pop_at"
             | "has"
+            | "sort"
+            | "sort_custom"
+            | "shuffle"
+            | "bsearch"
+            | "bsearch_custom"
+            | "reverse"
+            | "duplicate"
+            | "duplicate_deep"
+            | "slice"
             | "filter"
             | "map"
             | "any"
             | "all"
             | "reduce"
+            | "max"
+            | "min"
+            | "is_typed"
+            | "is_same_typed"
+            | "get_typed_builtin"
+            | "get_typed_class_name"
+            | "get_typed_script"
+            | "make_read_only"
+            | "is_read_only"
             | "sum"
             | "avg"
             | "count"

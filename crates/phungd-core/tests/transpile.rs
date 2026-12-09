@@ -757,7 +757,8 @@ fn generates_builtin_constructors_constants_and_split_stubs() {
                 "methods": [
                     { "name": "size", "return_type": "int", "is_static": false, "is_vararg": false },
                     { "name": "count", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "value", "type": "Vector2" }] },
-                    { "name": "resize", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "new_size", "type": "int" }] }
+                    { "name": "resize", "return_type": "int", "is_static": false, "is_vararg": false, "arguments": [{ "name": "new_size", "type": "int" }] },
+                    { "name": "to_byte_array", "return_type": "PackedByteArray", "is_static": false, "is_vararg": false }
                 ]
             }
         ],
@@ -788,9 +789,11 @@ fn generates_builtin_constructors_constants_and_split_stubs() {
     assert!(stubs.contains("public const int AXIS_X = 0;"));
     assert!(stubs.contains("public const Color WHITE = new Color();"));
 
-    // Packed*Array skips GDArray methods including `count` to avoid signature mismatch, keeps `resize`
-    assert!(stubs.contains("public function resize(int $new_size): int {}"));
+    // Packed*Array gets @extends GDArray<Vector2>, inherits GDArray methods without redeclaring them, and keeps unique methods
+    assert!(stubs.contains("/** @extends GDArray<Vector2> */\nclass PackedVector2Array extends GDArray {"));
+    assert!(stubs.contains("public function to_byte_array(): PackedByteArray {}"));
     assert!(!stubs.contains("public function count("));
+    assert!(!stubs.contains("public function resize("));
 
     // TypeIndex roundtrip preserves `builtin_classes`
     let idx = api.to_type_index();
@@ -958,4 +961,47 @@ class TierDemo extends RefCounted
     assert!(gd.contains(
         "\t\tvar sign: String = (func():\n\t\t\tif x > 0:\n\t\t\t\treturn \"pos\"\n\t\t\telse:\n\t\t\t\treturn \"nonpos\"\n\t\t).call()\n"
     ));
+}
+
+#[test]
+fn transpiles_full_gdarray_and_gddictionary_methods() {
+    let src = r#"<?php
+class Solver extends RefCounted
+{
+    public function solve(GDArray $nb_list, GDArray $solution, GDArray $f_arr, GDArray $placed, GDDictionary $memo, int $n, int $idx): GDArray
+    {
+        $nb_list->sort();
+        $rc = $solution->resize($n);
+        $solution->fill(-1);
+        $f_arr->remove_at($idx);
+        $copy = $placed->duplicate();
+        $memo_copy = $memo->duplicate();
+        return $copy;
+    }
+}
+"#;
+    let gd = transpile(src).expect("GDArray/GDDictionary standard methods should transpile");
+    assert!(gd.contains("nb_list.sort()"));
+    assert!(gd.contains("var rc: int = solution.resize(n)"));
+    assert!(gd.contains("solution.fill(-1)"));
+    assert!(gd.contains("f_arr.remove_at(idx)"));
+    assert!(gd.contains("var copy: Array = placed.duplicate()"));
+    assert!(gd.contains("var memo_copy: Dictionary = memo.duplicate()"));
+
+    let phungd_stubs = include_str!("../../../stubs/phungd_stubs.php");
+    for expected in [
+        "public function sort(): void",
+        "public function resize(int $size): int",
+        "public function fill(mixed $value): void",
+        "public function remove_at(int $position): void",
+        "public function duplicate(bool $deep = false): static",
+        "public function sort_custom(callable $func): void",
+        "public function shuffle(): void",
+        "public function path_join(string $path): GDString",
+    ] {
+        assert!(
+            phungd_stubs.contains(expected),
+            "phungd_stubs.php missing: {expected}"
+        );
+    }
 }
