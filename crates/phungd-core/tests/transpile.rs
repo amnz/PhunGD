@@ -1007,6 +1007,55 @@ class Solver extends RefCounted
 }
 
 #[test]
+fn transpiles_gdscript_builtin_functions_and_stubs() {
+    let src = r#"<?php
+class Assets extends Node
+{
+    public ?Texture2D $tex = null;
+
+    public function _ready(): void
+    {
+        $this->tex = load('res://assets/mole.png');
+        $c = Color8(255, 128, 0);
+        $ch = char(65);
+        $n = len([1, 2, 3]);
+        $ok = type_exists('Node2D');
+        $rad = PI * 2.0;
+        $full = TAU;
+    }
+}
+"#;
+    let gd = transpile(src).expect("@GDScript built-ins should transpile cleanly");
+    assert!(gd.contains("self.tex = load(\"res://assets/mole.png\")"));
+    assert!(gd.contains("var c: Color = Color8(255, 128, 0)"));
+    assert!(gd.contains("var ch: String = char(65)"));
+    assert!(gd.contains("var n: int = len([1, 2, 3])"));
+    assert!(gd.contains("var ok: bool = type_exists(\"Node2D\")"));
+    assert!(gd.contains("var rad: float = PI * 2.0"));
+    assert!(gd.contains("var full: float = TAU"));
+
+    let phungd_stubs = include_str!("../../../stubs/phungd_stubs.php");
+    for expected in [
+        "function load(string $path): mixed",
+        "function preload(string $path): mixed",
+        "const PI = 3.141592653589793;",
+        "const TAU = 6.283185307179586;",
+        "function Color8(int $r8, int $g8, int $b8, int $a8 = 255): Color",
+        "function len(mixed $var): int",
+        "function char(int $char): string",
+        "function is_instance_of(mixed $value, mixed $type): bool",
+        "function type_exists(string|StringName $type): bool",
+        "function get_stack(): GDArray",
+        "function print_debug(mixed ...$args): void",
+    ] {
+        assert!(
+            phungd_stubs.contains(expected),
+            "phungd_stubs.php missing: {expected}"
+        );
+    }
+}
+
+#[test]
 fn transpiles_builtin_operator_methods_with_precedence_and_types() {
     let src = r#"<?php
 class GridMath extends RefCounted

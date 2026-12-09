@@ -2165,6 +2165,9 @@ impl Codegen {
             Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
             Expr::Null(_) => None,
             Expr::Var(name, _) => self.lookup_var_type(name).cloned(),
+            Expr::Ident(name, _) if matches!(name.as_str(), "PI" | "TAU" | "INF" | "NAN") => {
+                Some(TypeExpr::Named("float".to_string()))
+            }
             Expr::Cast { ty, .. } => Some(TypeExpr::Named(ty.clone())),
             Expr::Unary { op, expr, .. } => match op {
                 UnaryOp::Not => Some(TypeExpr::Named("bool".to_string())),
@@ -2250,10 +2253,16 @@ impl Codegen {
                 }
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     match name.as_str() {
-                        "sprintf" | "str" => Some(TypeExpr::Named("string".to_string())),
-                        "intdiv" | "typeof" => Some(TypeExpr::Named("int".to_string())),
-                        "dict" => Some(TypeExpr::Named("GDDictionary".to_string())),
-                        "collect" => Some(TypeExpr::Named("GDArray".to_string())),
+                        "sprintf" | "str" | "char" => Some(TypeExpr::Named("string".to_string())),
+                        "intdiv" | "typeof" | "len" => Some(TypeExpr::Named("int".to_string())),
+                        "is_instance_of" | "type_exists" => {
+                            Some(TypeExpr::Named("bool".to_string()))
+                        }
+                        "Color8" => Some(TypeExpr::Named("Color".to_string())),
+                        "dict" | "inst_to_dict" => {
+                            Some(TypeExpr::Named("GDDictionary".to_string()))
+                        }
+                        "collect" | "get_stack" => Some(TypeExpr::Named("GDArray".to_string())),
                         "sname" => Some(TypeExpr::Named("StringName".to_string())),
                         "npath" => Some(TypeExpr::Named("NodePath".to_string())),
                         other if self.symbols.is_builtin_value_type(other) => {
