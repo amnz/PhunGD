@@ -1005,3 +1005,101 @@ class Solver extends RefCounted
         );
     }
 }
+
+#[test]
+fn transpiles_builtin_operator_methods_with_precedence_and_types() {
+    let src = r#"<?php
+class GridMath extends RefCounted
+{
+    public function add(int $a, int $b): int
+    {
+        return $a + $b;
+    }
+
+    public function compute(Vector2i $cur, Vector2i $dir, Vector2i $c, Vector2 $v, Color $col, Transform2D $xf): Vector2i
+    {
+        $nb = $cur->add($dir);
+        $prec1 = $cur->add($dir)->mul(2);
+        $prec2 = $cur->add($dir->mul(2));
+        $prec3 = $cur->sub($dir->sub($c));
+        $promoted = $cur->mul(0.5);
+        $rem = $cur->mod(3);
+        $inv = $dir->neg();
+        $neg_sum = $cur->add($dir)->neg();
+        $nx = $cur->add($dir)->x;
+        $norm = $v->mul(2.0)->normalized();
+        $tinted = $col->mul(0.5);
+        $transformed = $xf->mul($v);
+        $adder = $cur->add(?);
+        $piped = $dir |> $cur->add(?);
+        // Non-builtin receiver must remain a normal method call
+        $user_sum = $this->add(1, 2);
+        return $nb;
+    }
+}
+"#;
+    let gd = transpile(src).expect("builtin operator methods should transpile cleanly");
+    assert!(gd.contains("var nb: Vector2i = cur + dir"));
+    assert!(gd.contains("var prec1: Vector2i = (cur + dir) * 2"));
+    assert!(gd.contains("var prec2: Vector2i = cur + dir * 2"));
+    assert!(gd.contains("var prec3: Vector2i = cur - (dir - c)"));
+    assert!(gd.contains("var promoted: Vector2 = cur * 0.5"));
+    assert!(gd.contains("var rem: Vector2i = cur % 3"));
+    assert!(gd.contains("var inv: Vector2i = -dir"));
+    assert!(gd.contains("var neg_sum: Vector2i = -(cur + dir)"));
+    assert!(gd.contains("var nx = (cur + dir).x"));
+    assert!(gd.contains("var norm = (v * 2.0).normalized()"));
+    assert!(gd.contains("var tinted: Color = col * 0.5"));
+    assert!(gd.contains("var transformed: Vector2 = xf * v"));
+    assert!(gd.contains("var adder: Callable = (func(__p0): return cur + __p0)"));
+    assert!(gd.contains("var piped = cur + dir"));
+    assert!(gd.contains("var user_sum: int = self.add(1, 2)"));
+}
+
+#[test]
+fn generates_builtin_operator_stubs_from_extension_api() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [
+            {
+                "name": "Vector2i",
+                "constructors": [{ "index": 0 }],
+                "operators": [
+                    { "name": "unary-", "return_type": "Vector2i" },
+                    { "name": "+", "right_type": "Vector2i", "return_type": "Vector2i" },
+                    { "name": "-", "right_type": "Vector2i", "return_type": "Vector2i" },
+                    { "name": "*", "right_type": "int", "return_type": "Vector2i" },
+                    { "name": "*", "right_type": "float", "return_type": "Vector2" },
+                    { "name": "*", "right_type": "Vector2i", "return_type": "Vector2i" },
+                    { "name": "%", "right_type": "int", "return_type": "Vector2i" },
+                    { "name": "%", "right_type": "Vector2i", "return_type": "Vector2i" }
+                ],
+                "methods": []
+            },
+            {
+                "name": "Color",
+                "constructors": [{ "index": 0 }],
+                "operators": [
+                    { "name": "unary-", "return_type": "Color" },
+                    { "name": "+", "right_type": "Color", "return_type": "Color" },
+                    { "name": "*", "right_type": "float", "return_type": "Color" },
+                    { "name": "*", "right_type": "Color", "return_type": "Color" }
+                ],
+                "methods": []
+            }
+        ],
+        "classes": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+
+    assert!(stubs.contains("    public function add(Vector2i $rhs): Vector2i {}"));
+    assert!(stubs.contains("    public function sub(Vector2i $rhs): Vector2i {}"));
+    assert!(stubs.contains("    /** @return ($rhs is float ? Vector2 : Vector2i) */\n    public function mul(int|float|Vector2i $rhs): Vector2i|Vector2 {}"));
+    assert!(stubs.contains("    public function mod(int|Vector2i $rhs): Vector2i {}"));
+    assert!(stubs.contains("    public function neg(): Vector2i {}"));
+    assert!(stubs.contains("    public function add(Color $rhs): Color {}"));
+    assert!(stubs.contains("    public function mul(float|int|Color $rhs): Color {}"));
+    assert!(stubs.contains("    public function neg(): Color {}"));
+}

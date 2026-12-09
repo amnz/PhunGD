@@ -68,6 +68,13 @@ pub struct GodotArgInfo {
     pub has_default: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct GodotOperatorInfo {
+    pub op: String,
+    pub right_type: Option<String>,
+    pub return_type: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GodotClassInfo {
     pub name: String,
@@ -75,6 +82,7 @@ pub struct GodotClassInfo {
     pub is_singleton: bool,
     pub is_builtin: bool,
     pub constructors: Vec<Vec<GodotArgInfo>>,
+    pub operators: Vec<GodotOperatorInfo>,
     pub constants: Vec<(String, i64)>,
     pub typed_constants: Vec<(String, String)>, // (name, godot_type) for builtin value constants
     pub props: Vec<(String, String)>,           // (name, godot_type)
@@ -201,6 +209,7 @@ impl GodotApi {
                     is_singleton: false,
                     is_builtin: true,
                     constructors: Vec::new(),
+                    operators: Vec::new(),
                     constants: Vec::new(),
                     typed_constants: Vec::new(),
                     props: Vec::new(),
@@ -209,6 +218,31 @@ impl GodotApi {
                 if let Some(ctors) = bc.get("constructors").and_then(|v| v.as_array()) {
                     for c in ctors {
                         info.constructors.push(parse_args(c.get("arguments")));
+                    }
+                }
+                if let Some(ops) = bc.get("operators").and_then(|v| v.as_array()) {
+                    for o in ops {
+                        let Some(op_name) = o.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if !matches!(op_name, "+" | "-" | "*" | "/" | "%" | "unary-") {
+                            continue;
+                        }
+                        if name == "StringName" && op_name == "%" {
+                            continue;
+                        }
+                        let Some(ret) = o.get("return_type").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let right_type = o
+                            .get("right_type")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        info.operators.push(GodotOperatorInfo {
+                            op: op_name.to_string(),
+                            right_type,
+                            return_type: ret.to_string(),
+                        });
                     }
                 }
                 let mut seen_consts = HashSet::new();
@@ -304,6 +338,7 @@ impl GodotApi {
                     is_singleton,
                     is_builtin: false,
                     constructors: Vec::new(),
+                    operators: Vec::new(),
                     constants: Vec::new(),
                     typed_constants: Vec::new(),
                     props: Vec::new(),
@@ -636,6 +671,16 @@ impl GodotApi {
         if cls.is_builtin && !cls.constructors.is_empty() {
             let ctor_params = format_merged_constructor_params(&cls.constructors);
             out.push_str(&format!("    public function __construct({ctor_params}) {{}}\n"));
+        }
+
+        if cls.is_builtin && !cls.operators.is_empty() {
+            let existing_methods: HashSet<&str> = cls
+                .methods
+                .iter()
+                .map(|m| m.name.as_str())
+                .chain(ancestor_methods.iter().copied())
+                .collect();
+            write_builtin_operator_stubs(out, cname, &cls.operators, &existing_methods);
         }
 
         for m in &cls.methods {
@@ -1100,6 +1145,121 @@ fn is_valid_php_ident(s: &str) -> bool {
         return false;
     }
     bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn write_builtin_operator_stubs(
+    out: &mut String,
+    php_cls_name: &str,
+    operators: &[GodotOperatorInfo],
+    existing_methods: &HashSet<&str>,
+) {
+    const OP_METHODS: &[(&str, &str)] = &[
+        ("+", "add"),
+        ("-", "sub"),
+        ("*", "mul"),
+        ("/", "div"),
+        ("%", "mod"),
+        ("unary-", "neg"),
+    ];
+
+    for &(op_sym, method_name) in OP_METHODS {
+        if existing_methods.contains(method_name) {
+            continue;
+        }
+        if op_sym == "unary-" {
+            if let Some(op) = operators.iter().find(|o| o.op == "unary-") {
+                let ret = format_php_return_type(Some(&op.return_type));
+                out.push_str(&format!("    public function {method_name}(): {ret} {{}}\n"));
+            }
+            continue;
+        }
+
+        let matching: Vec<&GodotOperatorInfo> = operators
+            .iter()
+            .filter(|o| o.op == op_sym && o.right_type.is_some())
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+
+        let mut is_mixed_param = false;
+        let mut param_atoms: Vec<String> = Vec::new();
+        let mut is_mixed_ret = false;
+        let mut ret_atoms: Vec<String> = Vec::new();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+
+        for o in &matching {
+            let rt = o.right_type.as_deref().unwrap();
+            match collect_php_ctor_type_atoms(rt) {
+                None => is_mixed_param = true,
+                Some(list) => {
+                    for atom in list {
+                        if !param_atoms.contains(&atom) {
+                            param_atoms.push(atom);
+                        }
+                    }
+                }
+            }
+            let php_ret = format_php_return_type(Some(&o.return_type));
+            if php_ret == "mixed" {
+                is_mixed_ret = true;
+            } else {
+                for atom in php_ret.split('|') {
+                    let clean = atom.trim_start_matches('?').to_string();
+                    if !ret_atoms.contains(&clean) {
+                        ret_atoms.push(clean);
+                    }
+                }
+            }
+            let rhs_exact = match rt {
+                "int" => "int".to_string(),
+                "float" => "float".to_string(),
+                "String" => "string".to_string(),
+                other => php_class_name(other).to_string(),
+            };
+            let ret_exact = php_ret.trim_start_matches('?').to_string();
+            if !pairs.iter().any(|(r, _)| r == &rhs_exact) {
+                pairs.push((rhs_exact, ret_exact));
+            }
+        }
+
+        let param_ty = if is_mixed_param || param_atoms.is_empty() {
+            "mixed".to_string()
+        } else {
+            param_atoms.join("|")
+        };
+
+        let ret_ty = if is_mixed_ret || ret_atoms.is_empty() {
+            "mixed".to_string()
+        } else {
+            ret_atoms.join("|")
+        };
+
+        // When return type varies by `$rhs` (e.g. `Vector2i::mul(float) -> Vector2`, `Transform2D::mul(Vector2) -> Vector2`),
+        // emit a PHPStan/Intelephense conditional `@return` tag so callers keep the exact narrowed type.
+        if !is_mixed_ret && ret_atoms.len() > 1 {
+            let default_ret = if ret_atoms.iter().any(|r| r == php_cls_name) {
+                php_cls_name.to_string()
+            } else {
+                ret_atoms.last().cloned().unwrap_or_else(|| "mixed".to_string())
+            };
+            let non_default: Vec<&(String, String)> = pairs
+                .iter()
+                .filter(|(_, ret)| ret != &default_ret)
+                .collect();
+            if !non_default.is_empty() {
+                let mut cond = default_ret;
+                for (rhs_t, ret_t) in non_default.into_iter().rev() {
+                    cond = format!("($rhs is {rhs_t} ? {ret_t} : {cond})");
+                }
+                out.push_str(&format!("    /** @return {cond} */\n"));
+            }
+        }
+
+        out.push_str(&format!(
+            "    public function {method_name}({param_ty} $rhs): {ret_ty} {{}}\n"
+        ));
+    }
 }
 
 fn format_php_typed_const(godot_ty: &str) -> Option<(String, String)> {

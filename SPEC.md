@@ -95,7 +95,8 @@ PHP 8 の Attribute を使用し、IDEの構文チェックを維持する。
 ### 4. 変数・演算子・式
 - `$this->foo` -> `self.foo`
 - `self::FOO` / `self::$prop` / `self::bar()` -> `FOO` / `prop` / `bar()`（他クラスの静的プロパティ `Foo::$bar` -> `Foo.bar`、可視性チェック・型推論対応）
-- **Godot 組み込み値型の `new` 構文:** `Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array`, `NodePath`, `StringName` 等の `builtin_classes` に対して `new Type(...)` を書くと `Type.new(...)` ではなく `Type(...)` へ展開する（PHP 8.1+ の `const` / プロパティ初期値 / デフォルト引数で有効。従来の関数形式 `Vector2(...)` も後方互換で維持）。通常エンジン/ユーザー クラスは従来どおり `ClassName.new(...)`。
+- **Godot 組み込み値型の `new` 構文 & ゼロコスト演算子メソッド:** `Vector2`, `Vector2i`, `Color`, `Rect2`, `PackedVector2Array`, `NodePath`, `StringName` 等の `builtin_classes` に対して `new Type(...)` を書くと `Type.new(...)` ではなく `Type(...)` へ展開する（PHP 8.1+ の `const` / プロパティ初期値 / デフォルト引数で有効。従来の関数形式 `Vector2(...)` も後方互換で維持）。通常エンジン/ユーザー クラスは従来どおり `ClassName.new(...)`。
+  - また、PHP にはユーザー定義型の演算子オーバーロードが無いため、`extension_api.json` の `builtin_classes[].operators` から `->add()` / `->sub()` / `->mul()` / `->div()` / `->mod()` / `->neg()` メソッドをスタブ自動生成し、レシーバが組み込み値型と確定している場合のみ優先順位括弧付きでネイティブ演算子（`+`, `-`, `*`, `/`, `%`, 単項 `-`）へゼロコスト展開する（PFA `$cur->add(?)` やパイプにも対応）。
 - **予約語メンバー名:** `JavaScriptBridge::eval(...)` や `$obj->match(...)` のように `::` / `->` の右辺に PHP 予約語が来るケースをメンバー名として許容（単体の `eval(...)` 文・式呼び出しの禁止は維持）。
 - `$var` -> `var`（`$` を除去。ローカル変数の初回代入時に自動で `var` 宣言を付与）
 - `->` -> `.`、`::` -> `.`

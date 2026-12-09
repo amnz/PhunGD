@@ -1299,10 +1299,13 @@ impl Codegen {
                 self.render_array_lit(items, expected_type, base_indent)
             }
             Expr::Unary { op, expr, .. } => {
-                let inner = self.render_expr(expr, None)?;
+                let effective = self.desugar_builtin_op_expr(expr);
+                let check_expr = effective.as_ref().unwrap_or(expr.as_ref());
+                let inner = self.render_expr(check_expr, None)?;
                 let needs_parens = matches!(
-                    expr.as_ref(),
+                    check_expr,
                     Expr::Binary { .. }
+                        | Expr::Unary { .. }
                         | Expr::Ternary { .. }
                         | Expr::Coalesce { .. }
                         | Expr::InstanceOf { .. }
@@ -1408,6 +1411,13 @@ impl Codegen {
                 span,
             } => {
                 self.check_prop_access_visibility(target, method, false, *span)?;
+                if !has_placeholder(args) {
+                    if let Some(desugared) =
+                        self.desugar_builtin_op_call(target, method, args, *span)
+                    {
+                        return self.render_expr_multiline(&desugared, expected_type, base_indent);
+                    }
+                }
                 self.render_method_call(target, method, args, base_indent)
             }
             Expr::StaticAccess {
@@ -1784,10 +1794,81 @@ impl Codegen {
         Ok(format!("{invoke_prefix}({rendered_args})"))
     }
 
-    fn render_postfix_target(&self, target: &Expr) -> Result<String, TranspileError> {
-        let t = self.render_expr(target, None)?;
-        if matches!(
+    fn desugar_builtin_op_expr(&self, expr: &Expr) -> Option<Expr> {
+        let Expr::MethodCall {
             target,
+            method,
+            args,
+            span,
+        } = expr
+        else {
+            return None;
+        };
+        if has_placeholder(args) {
+            return None;
+        }
+        self.desugar_builtin_op_call(target, method, args, *span)
+    }
+
+    fn desugar_builtin_op_call(
+        &self,
+        target: &Expr,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Expr> {
+        let Some(TypeExpr::Named(ref target_cls)) = self.infer_expr_type(target) else {
+            return None;
+        };
+        if !self.symbols.is_builtin_value_type(target_cls) {
+            return None;
+        }
+        match (method, args.len()) {
+            ("add", 1) => Some(Expr::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(target.clone()),
+                right: Box::new(args[0].clone()),
+                span,
+            }),
+            ("sub", 1) => Some(Expr::Binary {
+                op: BinaryOp::Sub,
+                left: Box::new(target.clone()),
+                right: Box::new(args[0].clone()),
+                span,
+            }),
+            ("mul", 1) => Some(Expr::Binary {
+                op: BinaryOp::Mul,
+                left: Box::new(target.clone()),
+                right: Box::new(args[0].clone()),
+                span,
+            }),
+            ("div", 1) => Some(Expr::Binary {
+                op: BinaryOp::Div,
+                left: Box::new(target.clone()),
+                right: Box::new(args[0].clone()),
+                span,
+            }),
+            ("mod", 1) => Some(Expr::Binary {
+                op: BinaryOp::Mod,
+                left: Box::new(target.clone()),
+                right: Box::new(args[0].clone()),
+                span,
+            }),
+            ("neg", 0) => Some(Expr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(target.clone()),
+                span,
+            }),
+            _ => None,
+        }
+    }
+
+    fn render_postfix_target(&self, target: &Expr) -> Result<String, TranspileError> {
+        let effective = self.desugar_builtin_op_expr(target);
+        let check_target = effective.as_ref().unwrap_or(target);
+        let t = self.render_expr(check_target, None)?;
+        if matches!(
+            check_target,
             Expr::Binary { .. }
                 | Expr::Unary { .. }
                 | Expr::Ternary { .. }
@@ -1810,6 +1891,24 @@ impl Codegen {
         base_indent: usize,
     ) -> Result<String, TranspileError> {
         if has_placeholder(args) {
+            // Support PFA on builtin operator methods (e.g. `$cur->add(?)` -> `(func(__p0): return cur + __p0)`)
+            if args.len() == 1 && matches!(args[0], Expr::Placeholder(_)) {
+                if let Some(TypeExpr::Named(ref target_cls)) = self.infer_expr_type(target) {
+                    if self.symbols.is_builtin_value_type(target_cls) {
+                        if let Some((op_sym, prec)) = match method {
+                            "add" => Some(("+", bin_prec(BinaryOp::Add))),
+                            "sub" => Some(("-", bin_prec(BinaryOp::Sub))),
+                            "mul" => Some(("*", bin_prec(BinaryOp::Mul))),
+                            "div" => Some(("/", bin_prec(BinaryOp::Div))),
+                            "mod" => Some(("%", bin_prec(BinaryOp::Mod))),
+                            _ => None,
+                        } {
+                            let lhs = self.render_bin_operand(target, prec, false)?;
+                            return Ok(format!("(func(__p0): return {lhs} {op_sym} __p0)"));
+                        }
+                    }
+                }
+            }
             let t = self.render_postfix_target(target)?;
             return self.render_pfa(&format!("{t}.{method}"), args);
         }
@@ -2035,6 +2134,9 @@ impl Codegen {
         parent_prec: u8,
         is_right: bool,
     ) -> Result<String, TranspileError> {
+        if let Some(desugared) = self.desugar_builtin_op_expr(expr) {
+            return self.render_bin_operand(&desugared, parent_prec, is_right);
+        }
         let s = self.render_expr(expr, None)?;
         let needs_parens = match expr {
             Expr::Binary { op, .. } => {
@@ -2085,8 +2187,15 @@ impl Codegen {
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
-                | BinaryOp::Shr
-                | BinaryOp::Mod => Some(TypeExpr::Named("int".to_string())),
+                | BinaryOp::Shr => Some(TypeExpr::Named("int".to_string())),
+                BinaryOp::Mod => {
+                    if let Some(TypeExpr::Named(ref a)) = self.infer_expr_type(left) {
+                        if matches!(a.as_str(), "Vector2i" | "Vector3i" | "Vector4i") {
+                            return Some(TypeExpr::Named(a.clone()));
+                        }
+                    }
+                    Some(TypeExpr::Named("int".to_string()))
+                }
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
                     let lt = self.infer_expr_type(left)?;
                     let rt = self.infer_expr_type(right)?;
@@ -2107,6 +2216,10 @@ impl Codegen {
                             if *op == BinaryOp::Add && a == "string" && b == "string" =>
                         {
                             Some(TypeExpr::Named("string".to_string()))
+                        }
+                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b)) => {
+                            infer_builtin_binary_type(*op, a, b, &self.symbols)
+                                .map(|n| TypeExpr::Named(n.to_string()))
                         }
                         _ => None,
                     }
@@ -2156,10 +2269,13 @@ impl Codegen {
                 target,
                 method,
                 args,
-                ..
+                span,
             } => {
                 if has_placeholder(args) {
                     return Some(TypeExpr::Named("Callable".to_string()));
+                }
+                if let Some(desugared) = self.desugar_builtin_op_call(target, method, args, *span) {
+                    return self.infer_expr_type(&desugared);
                 }
                 let target_ty = self.infer_expr_type(target);
                 if matches!(target.as_ref(), Expr::This(_)) {
@@ -2718,6 +2834,62 @@ fn is_gd_reserved_keyword(name: &str) -> bool {
             | "breakpoint"
             | "void"
     )
+}
+
+fn infer_builtin_binary_type<'a>(
+    op: BinaryOp,
+    a: &'a str,
+    b: &'a str,
+    symbols: &SymbolTable,
+) -> Option<&'a str> {
+    if a == b && symbols.is_builtin_value_type(a) {
+        return Some(a);
+    }
+    if matches!(op, BinaryOp::Mul | BinaryOp::Div) {
+        // Integer vectors scaled by float promote to float vectors in Godot 4
+        if b == "float" {
+            match a {
+                "Vector2i" => return Some("Vector2"),
+                "Vector3i" => return Some("Vector3"),
+                "Vector4i" => return Some("Vector4"),
+                _ => {}
+            }
+        }
+        if op == BinaryOp::Mul && a == "float" {
+            match b {
+                "Vector2i" => return Some("Vector2"),
+                "Vector3i" => return Some("Vector3"),
+                "Vector4i" => return Some("Vector4"),
+                _ => {}
+            }
+        }
+        // Builtin value type scaled/divided by int or float
+        if matches!(b, "int" | "float") && symbols.is_builtin_value_type(a) {
+            return Some(a);
+        }
+        if op == BinaryOp::Mul && matches!(a, "int" | "float") && symbols.is_builtin_value_type(b) {
+            return Some(b);
+        }
+    }
+    if op == BinaryOp::Mul {
+        match (a, b) {
+            ("Transform2D", "Vector2") | ("Vector2", "Transform2D") => return Some("Vector2"),
+            ("Transform2D", "Rect2") | ("Rect2", "Transform2D") => return Some("Rect2"),
+            ("Transform2D", "PackedVector2Array") | ("PackedVector2Array", "Transform2D") => {
+                return Some("PackedVector2Array");
+            }
+            ("Transform3D" | "Basis" | "Quaternion", "Vector3")
+            | ("Vector3", "Transform3D" | "Basis" | "Quaternion") => return Some("Vector3"),
+            ("Transform3D", "Plane") | ("Plane", "Transform3D") => return Some("Plane"),
+            ("Transform3D", "AABB") | ("AABB", "Transform3D") => return Some("AABB"),
+            ("Transform3D", "PackedVector3Array") | ("PackedVector3Array", "Transform3D") => {
+                return Some("PackedVector3Array");
+            }
+            ("Projection", "Vector4") | ("Vector4", "Projection") => return Some("Vector4"),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_gd_simple_type(ty: &TypeExpr) -> bool {
