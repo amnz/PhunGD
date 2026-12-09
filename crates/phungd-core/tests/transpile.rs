@@ -1459,3 +1459,205 @@ class BoardInput extends RefCounted
     let bad_fcc = "<?php class Bad { public function f(): callable { return Direction::tryFrom(...); } }";
     assert!(transpile_with_symbols(bad_fcc, &symbols).is_err());
 }
+
+#[test]
+fn transpiles_signal_properties_method_emit_desugaring_and_compile_time_validation() {
+    let trait_src = r#"<?php
+trait AudioEmitter
+{
+    #[Signal('sfx_name: string', 'pitch_jitter: float')]
+    public Signal $sfx_requested;
+}
+"#;
+
+    let emitter_src = r#"<?php
+class BoardEmitter extends Node
+{
+    use AudioEmitter;
+
+    #[Signal]
+    public Signal $board_cleared;
+
+    #[Signal(['row' => 'int', 'col' => 'int', 'items' => 'GDArray<int>'])]
+    public Signal $cell_changed;
+
+    #[Signal('payload')]
+    public Signal $raw_event;
+
+    #[Signal]
+    public function cleared(int $stage_id): void {}
+
+    #[Signal]
+    public function stepped(string $kind, float $gain = 1.0): void {}
+
+    public function trigger(GDArray $nums, mixed $dyn): void
+    {
+        $this->board_cleared->emit();
+        $this->sfx_requested->emit('ui_click', 0.05);
+        $this->sfx_requested->emit('ui_click', 1); // int -> float widening allowed
+        $this->sfx_requested->emit(sname('ui_click'), 0.2); // StringName -> string allowed
+        $this->cell_changed->emit(2, 3, $nums);
+        $this->raw_event->emit($dyn);
+
+        $this->cleared(5);
+        $this->stepped('walk');
+        $this->stepped('run', 0.5);
+        $cb = $this->cleared(...);
+        $pfa = $this->stepped('hop', ?);
+    }
+}
+"#;
+
+    let listener_src = r#"<?php
+class GameController extends Node
+{
+    public function wire(BoardEmitter $board): void
+    {
+        $board->sfx_requested->connect($this->on_sfx(...));
+        $board->sfx_requested->emit('fanfare', 0.0);
+        $board->cleared(9);
+        await($board->board_cleared);
+    }
+
+    public function on_sfx(string $sfx_name, float $pitch_jitter): void {}
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(trait_src).unwrap();
+    symbols.register_source(emitter_src).unwrap();
+    symbols.register_source(listener_src).unwrap();
+
+    let emitter_gd =
+        transpile_with_symbols(emitter_src, &symbols).expect("emitter should transpile cleanly");
+    assert!(emitter_gd.contains("signal sfx_requested(sfx_name: String, pitch_jitter: float)"));
+    assert!(emitter_gd.contains("signal board_cleared\n"));
+    assert!(emitter_gd.contains("signal cell_changed(row: int, col: int, items: Array[int])"));
+    assert!(emitter_gd.contains("signal raw_event(payload)"));
+    assert!(emitter_gd.contains("signal cleared(stage_id: int)"));
+    assert!(emitter_gd.contains("signal stepped(kind: String, gain: float)"));
+    assert!(!emitter_gd.contains("var sfx_requested"));
+    assert!(!emitter_gd.contains("var board_cleared"));
+    assert!(emitter_gd.contains("self.board_cleared.emit()"));
+    assert!(emitter_gd.contains("self.sfx_requested.emit(\"ui_click\", 0.05)"));
+    assert!(emitter_gd.contains("self.cleared.emit(5)"));
+    assert!(emitter_gd.contains("self.stepped.emit(\"walk\", 1.0)"));
+    assert!(emitter_gd.contains("self.stepped.emit(\"run\", 0.5)"));
+    assert!(emitter_gd.contains("var cb: Callable = self.cleared.emit"));
+    assert!(emitter_gd.contains("var pfa: Callable = (func(__p0): return self.stepped.emit(\"hop\", __p0))"));
+
+    let listener_gd =
+        transpile_with_symbols(listener_src, &symbols).expect("listener should transpile cleanly");
+    assert!(listener_gd.contains("board.sfx_requested.connect(self.on_sfx)"));
+    assert!(listener_gd.contains("board.sfx_requested.emit(\"fanfare\", 0.0)"));
+    assert!(listener_gd.contains("board.cleared.emit(9)"));
+    assert!(listener_gd.contains("await board.board_cleared"));
+
+    // Compile-time emit validation errors (property signals & cross-class signals)
+    let bad_arity_few = r#"<?php
+class BadArity extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit('ui_click'); }
+}"#;
+    let err = transpile_with_symbols(bad_arity_few, &symbols).unwrap_err();
+    assert!(err.message.contains("expects 2 argument(s), got 1"));
+
+    let bad_arity_many = r#"<?php
+class BadArity2 extends Node {
+    public function f(BoardEmitter $b): void { $b->board_cleared->emit(1); }
+}"#;
+    let err = transpile_with_symbols(bad_arity_many, &symbols).unwrap_err();
+    assert!(err.message.contains("expects 0 argument(s), got 1"));
+
+    let bad_type_arg1 = r#"<?php
+class BadType1 extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit(123, 0.05); }
+}"#;
+    let err = transpile_with_symbols(bad_type_arg1, &symbols).unwrap_err();
+    assert!(err.message.contains("expects `string`, got `int`"));
+
+    let bad_type_arg2 = r#"<?php
+class BadType2 extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit('ui_click', 'loud'); }
+}"#;
+    let err = transpile_with_symbols(bad_type_arg2, &symbols).unwrap_err();
+    assert!(err.message.contains("expects `float`, got `string`"));
+
+    let bad_null_arg = r#"<?php
+class BadNull extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit(null, 0.05); }
+}"#;
+    let err = transpile_with_symbols(bad_null_arg, &symbols).unwrap_err();
+    assert!(err.message.contains("got `null`"));
+
+    let bad_method_signal_type = r#"<?php
+class BadMethodSig extends Node {
+    public function f(BoardEmitter $b): void { $b->cleared('wrong'); }
+}"#;
+    let err = transpile_with_symbols(bad_method_signal_type, &symbols).unwrap_err();
+    assert!(err.message.contains("expects `int`, got `string`"));
+
+    let bad_attr_syntax = r#"<?php
+class BadAttr extends Node {
+    #[Signal(123)]
+    public Signal $broken;
+}"#;
+    assert!(transpile_with_symbols(bad_attr_syntax, &symbols).is_err());
+}
+
+#[test]
+fn generates_godot_builtin_class_signal_stubs_and_index() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [],
+        "classes": [
+            {
+                "name": "Node",
+                "inherits": "Object",
+                "properties": [],
+                "signals": [
+                    { "name": "ready" },
+                    { "name": "child_entered_tree", "arguments": [ { "name": "node", "type": "Node" } ] }
+                ],
+                "methods": []
+            },
+            {
+                "name": "BaseButton",
+                "inherits": "Node",
+                "properties": [
+                    { "name": "button_pressed", "type": "bool" }
+                ],
+                "signals": [
+                    { "name": "pressed" },
+                    { "name": "toggled", "arguments": [ { "name": "toggled_on", "type": "bool" } ] },
+                    { "name": "button_pressed" },
+                    { "name": "ready" }
+                ],
+                "methods": []
+            }
+        ],
+        "singletons": [],
+        "utility_functions": [],
+        "global_constants": [],
+        "global_enums": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+    assert!(stubs.contains("    public Signal $ready;\n"));
+    assert!(stubs.contains("    /** Signal: child_entered_tree(?Node $node) */\n    public Signal $child_entered_tree;\n"));
+    assert!(stubs.contains("    public Signal $pressed;\n"));
+    assert!(stubs.contains("    /** Signal: toggled(bool $toggled_on) */\n    public Signal $toggled;\n"));
+    // Colliding property `button_pressed` and ancestor signal `ready` must not be duplicated on BaseButton
+    assert_eq!(stubs.matches("public Signal $ready;").count(), 1);
+    assert!(!stubs.contains("public Signal $button_pressed;"));
+
+    let idx = api.to_type_index();
+    assert_eq!(
+        idx.props.get("BaseButton").and_then(|m| m.get("pressed")).map(|s| s.as_str()),
+        Some("Signal")
+    );
+    assert_eq!(
+        idx.props.get("Node").and_then(|m| m.get("ready")).map(|s| s.as_str()),
+        Some("Signal")
+    );
+}

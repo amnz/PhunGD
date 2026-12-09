@@ -75,6 +75,12 @@ pub struct GodotOperatorInfo {
     pub return_type: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct GodotSignalInfo {
+    pub name: String,
+    pub args: Vec<GodotArgInfo>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GodotClassInfo {
     pub name: String,
@@ -86,6 +92,7 @@ pub struct GodotClassInfo {
     pub constants: Vec<(String, i64)>,
     pub typed_constants: Vec<(String, String)>, // (name, godot_type) for builtin value constants
     pub props: Vec<(String, String)>,           // (name, godot_type)
+    pub signals: Vec<GodotSignalInfo>,
     pub methods: Vec<GodotMethodInfo>,
 }
 
@@ -213,6 +220,7 @@ impl GodotApi {
                     constants: Vec::new(),
                     typed_constants: Vec::new(),
                     props: Vec::new(),
+                    signals: Vec::new(),
                     methods: Vec::new(),
                 };
                 if let Some(ctors) = bc.get("constructors").and_then(|v| v.as_array()) {
@@ -342,6 +350,7 @@ impl GodotApi {
                     constants: Vec::new(),
                     typed_constants: Vec::new(),
                     props: Vec::new(),
+                    signals: Vec::new(),
                     methods: Vec::new(),
                 };
 
@@ -385,6 +394,25 @@ impl GodotApi {
                             if is_valid_php_ident(pn) && seen_props.insert(pn.to_string()) {
                                 info.props.push((pn.to_string(), pt.to_string()));
                             }
+                        }
+                    }
+                }
+
+                let mut seen_signals = HashSet::new();
+                if let Some(signals) = cls.get("signals").and_then(|v| v.as_array()) {
+                    for s in signals {
+                        let Some(sn) = s.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if is_valid_php_ident(sn)
+                            && !seen_props.contains(sn)
+                            && seen_signals.insert(sn.to_string())
+                        {
+                            let args = parse_args(s.get("arguments"));
+                            info.signals.push(GodotSignalInfo {
+                                name: sn.to_string(),
+                                args,
+                            });
                         }
                     }
                 }
@@ -471,6 +499,11 @@ impl GodotApi {
                 if let Some(mapped) = normalize_godot_type_for_phungd(pt) {
                     p_map.insert(pn.clone(), mapped);
                 }
+            }
+            for sig in &cls.signals {
+                p_map
+                    .entry(sig.name.clone())
+                    .or_insert_with(|| "Signal".to_string());
             }
             if !p_map.is_empty() {
                 idx.props.insert(cls_name, p_map);
@@ -615,7 +648,11 @@ impl GodotApi {
             );
             class_props_map.insert(
                 cls.name.as_str(),
-                cls.props.iter().map(|(n, _)| n.as_str()).collect(),
+                cls.props
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .chain(cls.signals.iter().map(|s| s.name.as_str()))
+                    .collect(),
             );
         }
         (parent_map, class_methods_map, class_props_map)
@@ -674,6 +711,25 @@ impl GodotApi {
             }
             let php_ty = format_php_prop_type(pt);
             out.push_str(&format!("    public {php_ty} ${pn};\n"));
+        }
+
+        for sig in &cls.signals {
+            if ancestor_props.contains(sig.name.as_str()) {
+                continue;
+            }
+            if !sig.args.is_empty() {
+                let sig_args: Vec<String> = sig
+                    .args
+                    .iter()
+                    .map(|a| format!("{} ${}", format_php_prop_type(&a.ty), a.name))
+                    .collect();
+                out.push_str(&format!(
+                    "    /** Signal: {}({}) */\n",
+                    sig.name,
+                    sig_args.join(", ")
+                ));
+            }
+            out.push_str(&format!("    public Signal ${};\n", sig.name));
         }
 
         if cls.is_builtin && !cls.constructors.is_empty() {
