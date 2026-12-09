@@ -1544,7 +1544,7 @@ class GameController extends Node
     assert!(emitter_gd.contains("self.stepped.emit(\"walk\", 1.0)"));
     assert!(emitter_gd.contains("self.stepped.emit(\"run\", 0.5)"));
     assert!(emitter_gd.contains("var cb: Callable = self.cleared.emit"));
-    assert!(emitter_gd.contains("var pfa: Callable = (func(__p0): return self.stepped.emit(\"hop\", __p0))"));
+    assert!(emitter_gd.contains("var pfa: Callable = (func(__p0): self.stepped.emit(\"hop\", __p0))"));
 
     let listener_gd =
         transpile_with_symbols(listener_src, &symbols).expect("listener should transpile cleanly");
@@ -1817,4 +1817,86 @@ fn emits_dynamic_proxy_magic_methods_for_java_and_javascript_objects() {
     // Regular classes like Node do not receive dynamic proxy magic methods
     let node_section = stubs.split("class Node extends GDObject {").nth(1).unwrap();
     assert!(!node_section.contains("__call"));
+}
+
+#[test]
+fn transpiles_void_arrow_functions_pfa_and_inline_closures() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [],
+        "classes": [
+            {
+                "name": "CanvasItem",
+                "inherits": "Node",
+                "properties": [],
+                "signals": [ { "name": "draw" } ],
+                "methods": [
+                    { "name": "queue_redraw" }
+                ]
+            },
+            {
+                "name": "Control",
+                "inherits": "CanvasItem",
+                "properties": [],
+                "signals": [],
+                "methods": []
+            }
+        ],
+        "singletons": [],
+        "utility_functions": [
+            { "name": "print", "is_vararg": true }
+        ],
+        "global_constants": [],
+        "global_enums": []
+    }"#;
+    let index = GodotApi::from_extension_api_json(mini_api).unwrap().to_type_index();
+    assert_eq!(
+        index.methods.get("CanvasItem").and_then(|m| m.get("queue_redraw")).map(|s| s.as_str()),
+        Some("void")
+    );
+    assert_eq!(index.utilities.get("print").map(|s| s.as_str()), Some("void"));
+
+    let src = r#"<?php
+class HexBoardView extends Control
+{
+    public ?Control $_terrain_canvas = null;
+    #[Signal('name: string')]
+    public Signal $sfx;
+
+    public function _draw_terrain(Control $canvas): void {}
+    public function double_it(int $n): int { return $n * 2; }
+
+    public function _ready(): void
+    {
+        $this->_terrain_canvas->draw->connect(fn() => $this->_draw_terrain($this->_terrain_canvas));
+        $this->_terrain_canvas->draw->connect(fn(): void => $this->_draw_terrain($this->_terrain_canvas));
+        $this->_terrain_canvas->draw->connect(fn() => $this->queue_redraw());
+        $this->_terrain_canvas->draw->connect(fn() => print('drawn'));
+        $this->_terrain_canvas->draw->connect(fn() => $this->sfx->emit('ok'));
+        $this->_terrain_canvas->draw->connect(function (): void {
+            $this->_draw_terrain($this->_terrain_canvas);
+        });
+
+        $pfa_void = $this->_draw_terrain(?);
+        $pfa_val = $this->double_it(?);
+        $scale = fn(Vector2 $v) => $v->mul(2.0);
+        $doubler = fn(int $x) => $x * 2;
+    }
+}
+"#;
+    let mut symbols = SymbolTable::new();
+    symbols.load_godot_type_index(&index);
+    symbols.register_source(src).unwrap();
+
+    let gd = transpile_with_symbols(src, &symbols).expect("should transpile cleanly");
+    assert!(gd.contains("self._terrain_canvas.draw.connect(func(): self._draw_terrain(self._terrain_canvas))"));
+    assert!(gd.contains("self._terrain_canvas.draw.connect(func() -> void: self._draw_terrain(self._terrain_canvas))"));
+    assert!(gd.contains("self._terrain_canvas.draw.connect(func(): self.queue_redraw())"));
+    assert!(gd.contains("self._terrain_canvas.draw.connect(func(): print(\"drawn\"))"));
+    assert!(gd.contains("self._terrain_canvas.draw.connect(func(): self.sfx.emit(\"ok\"))"));
+    assert!(gd.contains("self._terrain_canvas.draw.connect(func() -> void:\n\t\tself._draw_terrain(self._terrain_canvas))"));
+    assert!(gd.contains("var pfa_void: Callable = (func(__p0): self._draw_terrain(__p0))"));
+    assert!(gd.contains("var pfa_val: Callable = (func(__p0): return self.double_it(__p0))"));
+    assert!(gd.contains("var scale: Callable = func(v: Vector2): return v * 2.0"));
+    assert!(gd.contains("var doubler: Callable = func(x: int): return x * 2"));
 }

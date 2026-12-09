@@ -1208,7 +1208,9 @@ impl Codegen {
                     let effective_ty = match doc_ty {
                         Some(TypeExpr::Named(ref n)) if n == "mixed" => None,
                         Some(ty) => Some(ty),
-                        None => self.infer_expr_type(value),
+                        None => self
+                            .infer_expr_type(value)
+                            .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "void")),
                     };
                     let type_ann = effective_ty
                         .as_ref()
@@ -1591,7 +1593,7 @@ impl Codegen {
                     if sig.is_method_decl {
                         let t = self.render_postfix_target(target)?;
                         if has_placeholder(args) {
-                            return self.render_pfa(&format!("{t}.{method}.emit"), args);
+                            return self.render_pfa(&format!("{t}.{method}.emit"), args, true);
                         }
                         let mut effective_args: Vec<Expr> = args.to_vec();
                         if effective_args.len() < sig.params.len()
@@ -1606,7 +1608,7 @@ impl Codegen {
                             }
                         }
                         self.validate_signal_emit_args(method, &sig.params, &effective_args, *span)?;
-                        let rendered_args = self.render_args(&effective_args)?;
+                        let rendered_args = self.render_args_at(&effective_args, base_indent)?;
                         return Ok(format!("{t}.{method}.emit({rendered_args})"));
                     }
                 }
@@ -1666,9 +1668,10 @@ impl Codegen {
                         Expr::ParentRef(_) => format!("super.{effective_method}"),
                         other => format!("{}.{effective_method}", self.render_expr(other, None)?),
                     };
-                    return self.render_pfa(&target_prefix, args);
+                    let is_void = self.is_void_static_call(class, method);
+                    return self.render_pfa(&target_prefix, args, is_void);
                 }
-                let rendered_args = self.render_args(args)?;
+                let rendered_args = self.render_args_at(args, base_indent)?;
                 match class.as_ref() {
                     Expr::SelfRef(_) => Ok(format!("{effective_method}({rendered_args})")),
                     Expr::ParentRef(_) => Ok(format!("super.{effective_method}({rendered_args})")),
@@ -1678,7 +1681,9 @@ impl Codegen {
                     }
                 }
             }
-            Expr::Call { callee, args, .. } => self.render_call(callee, args, expected_type),
+            Expr::Call { callee, args, .. } => {
+                self.render_call(callee, args, expected_type, base_indent)
+            }
             Expr::FirstClassCallable { target, .. } => {
                 if let Expr::PropAccess {
                     target: owner,
@@ -1702,23 +1707,43 @@ impl Codegen {
                 ..
             } => {
                 let mut ps = Vec::new();
+                let mut sub = Codegen::with_symbols(&self.symbols);
+                sub.current_class = self.current_class.clone();
+                sub.const_types = self.const_types.clone();
+                sub.prop_types = self.prop_types.clone();
+                sub.method_return_types = self.method_return_types.clone();
+                sub.scopes = self.scopes.clone();
+                sub.indent = base_indent;
+                sub.push_scope();
                 for p in params {
                     check_gd_reserved(&p.name, p.span)?;
+                    sub.declare_var(&p.name, p.ty.clone());
                     let ann = p
                         .ty
                         .as_ref()
                         .and_then(|t| render_gd_type(t, &self.symbols))
                         .map(|t| format!(": {t}"))
                         .unwrap_or_default();
-                    ps.push(format!("{}{ann}", p.name));
+                    let def = if let Some(d) = &p.default {
+                        format!(" = {}", self.render_expr(d, p.ty.as_ref())?)
+                    } else {
+                        String::new()
+                    };
+                    ps.push(format!("{}{ann}{def}", p.name));
                 }
+                let is_void = matches!(return_type, Some(TypeExpr::Named(n)) if n == "void")
+                    || sub.is_void_expr(body);
                 let ret_ann = return_type
                     .as_ref()
                     .and_then(|t| render_gd_type(t, &self.symbols))
                     .map(|t| format!(" -> {t}"))
                     .unwrap_or_default();
-                let b = self.render_expr(body, return_type.as_ref())?;
-                Ok(format!("func({}){ret_ann}: return {b}", ps.join(", ")))
+                let b = sub.render_expr_multiline(body, return_type.as_ref(), base_indent)?;
+                if is_void {
+                    Ok(format!("func({}){ret_ann}: {b}", ps.join(", ")))
+                } else {
+                    Ok(format!("func({}){ret_ann}: return {b}", ps.join(", ")))
+                }
             }
             Expr::Closure {
                 params,
@@ -1774,7 +1799,7 @@ impl Codegen {
                     return Ok("[]".to_string());
                 }
                 let gd_class = map_class_name(class);
-                let rendered_args = self.render_args(args)?;
+                let rendered_args = self.render_args_at(args, base_indent)?;
                 if self.symbols.is_builtin_value_type(class)
                     || matches!(class.as_str(), "GDArray" | "GDDictionary" | "GDString")
                 {
@@ -1898,6 +1923,7 @@ impl Codegen {
         callee: &Expr,
         args: &[Expr],
         expected_type: Option<&TypeExpr>,
+        base_indent: usize,
     ) -> Result<String, TranspileError> {
         if let Expr::Ident(name, _) = callee {
             // Godot & PhunGD helper functions (zero-cost macros)
@@ -2018,10 +2044,11 @@ impl Codegen {
         };
 
         if has_placeholder(args) {
-            return self.render_pfa(&invoke_prefix, args);
+            let is_void = self.is_void_fn_call(callee);
+            return self.render_pfa(&invoke_prefix, args, is_void);
         }
 
-        let rendered_args = self.render_args(args)?;
+        let rendered_args = self.render_args_at(args, base_indent)?;
         Ok(format!("{invoke_prefix}({rendered_args})"))
     }
 
@@ -2142,7 +2169,8 @@ impl Codegen {
                 }
             }
             let t = self.render_postfix_target(target)?;
-            return self.render_pfa(&format!("{t}.{method}"), args);
+            let is_void = self.is_void_method_call(target, method);
+            return self.render_pfa(&format!("{t}.{method}"), args, is_void);
         }
 
         let t = self.render_postfix_target(target)?;
@@ -2193,12 +2221,17 @@ impl Codegen {
             _ => {}
         }
 
-        let rendered_args = self.render_args(args)?;
+        let rendered_args = self.render_args_at(args, base_indent)?;
         Ok(format!("{t}.{method}({rendered_args})"))
     }
 
     /// PHP 8.6 Partial Function Application (PFA)
-    fn render_pfa(&self, callee_str: &str, args: &[Expr]) -> Result<String, TranspileError> {
+    fn render_pfa(
+        &self,
+        callee_str: &str,
+        args: &[Expr],
+        is_void: bool,
+    ) -> Result<String, TranspileError> {
         let mut param_names = Vec::new();
         let mut call_args = Vec::new();
         let mut captured_params = Vec::new();
@@ -2220,11 +2253,19 @@ impl Codegen {
             }
         }
 
-        let inner_lambda = format!(
-            "func({}): return {callee_str}({})",
-            param_names.join(", "),
-            call_args.join(", ")
-        );
+        let inner_lambda = if is_void {
+            format!(
+                "func({}): {callee_str}({})",
+                param_names.join(", "),
+                call_args.join(", ")
+            )
+        } else {
+            format!(
+                "func({}): return {callee_str}({})",
+                param_names.join(", "),
+                call_args.join(", ")
+            )
+        };
 
         if captured_params.is_empty() {
             Ok(format!("({inner_lambda})"))
@@ -2354,10 +2395,139 @@ impl Codegen {
         Ok(format!("(func():\n{body}\n{close_indent}).call()"))
     }
 
-    fn render_args(&self, args: &[Expr]) -> Result<String, TranspileError> {
-        let rendered: Result<Vec<String>, _> =
-            args.iter().map(|a| self.render_expr(a, None)).collect();
+    fn render_args_at(&self, args: &[Expr], base_indent: usize) -> Result<String, TranspileError> {
+        let rendered: Result<Vec<String>, _> = args
+            .iter()
+            .map(|a| self.render_expr_multiline(a, None, base_indent))
+            .collect();
         Ok(rendered?.join(", "))
+    }
+
+    fn is_void_expr(&self, expr: &Expr) -> bool {
+        if matches!(
+            self.infer_expr_type(expr),
+            Some(TypeExpr::Named(ref n)) if n == "void"
+        ) {
+            return true;
+        }
+        match expr {
+            Expr::MethodCall { target, method, .. } => self.is_void_method_call(target, method),
+            Expr::StaticCall { class, method, .. } => self.is_void_static_call(class, method),
+            Expr::Call { callee, .. } => self.is_void_fn_call(callee),
+            _ => false,
+        }
+    }
+
+    fn is_void_fn_call(&self, callee: &Expr) -> bool {
+        if let Expr::Ident(name, _) = callee {
+            if matches!(
+                name.as_str(),
+                "print"
+                    | "printerr"
+                    | "printraw"
+                    | "prints"
+                    | "printt"
+                    | "print_rich"
+                    | "print_debug"
+                    | "print_stack"
+                    | "push_error"
+                    | "push_warning"
+                    | "randomize"
+                    | "seed"
+                    | "assert"
+            ) {
+                return true;
+            }
+            if matches!(
+                self.symbols.utility_functions.get(name),
+                Some(TypeExpr::Named(n)) if n == "void"
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_void_method_call(&self, target: &Expr, method: &str) -> bool {
+        if self
+            .lookup_signal_for_target(target, method)
+            .is_some_and(|s| s.is_method_decl)
+        {
+            return true;
+        }
+        if matches!(
+            method,
+            "emit"
+                | "disconnect"
+                | "append"
+                | "append_array"
+                | "push_back"
+                | "push_front"
+                | "clear"
+                | "fill"
+                | "reverse"
+                | "shuffle"
+                | "sort"
+                | "sort_custom"
+                | "remove_at"
+                | "erase"
+                | "assign"
+                | "make_read_only"
+                | "merge"
+                | "queue_redraw"
+                | "queue_free"
+                | "add_child"
+                | "remove_child"
+                | "move_child"
+                | "hide"
+                | "show"
+                | "set_process"
+                | "set_physics_process"
+                | "set_deferred"
+                | "call_deferred"
+        ) {
+            return true;
+        }
+        if matches!(target, Expr::This(_)) {
+            if matches!(
+                self.method_return_types.get(method),
+                Some(TypeExpr::Named(n)) if n == "void"
+            ) {
+                return true;
+            }
+            if let Some(cur) = self.current_class.as_deref() {
+                if matches!(
+                    self.symbols.lookup_method_return(cur, method),
+                    Some(TypeExpr::Named(ref n)) if n == "void"
+                ) {
+                    return true;
+                }
+            }
+        } else if let Some(target_ty) = self.infer_expr_type(target) {
+            if let Some(target_cls) = unwrap_named_type(&target_ty) {
+                if matches!(
+                    self.symbols.lookup_method_return(target_cls, method),
+                    Some(TypeExpr::Named(ref n)) if n == "void"
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_void_static_call(&self, class: &Expr, method: &str) -> bool {
+        match class {
+            Expr::SelfRef(_) => matches!(
+                self.method_return_types.get(method),
+                Some(TypeExpr::Named(n)) if n == "void"
+            ),
+            Expr::Ident(cls, _) => matches!(
+                self.symbols.lookup_method_return(cls, method),
+                Some(TypeExpr::Named(ref n)) if n == "void"
+            ),
+            _ => false,
+        }
     }
 
     fn render_bin_operand(
