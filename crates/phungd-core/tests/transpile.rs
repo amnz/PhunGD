@@ -1661,3 +1661,96 @@ fn generates_godot_builtin_class_signal_stubs_and_index() {
         Some("Signal")
     );
 }
+
+#[test]
+fn emits_narrow_param_types_for_virtual_methods_to_avoid_php_contravariance_errors() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [],
+        "classes": [
+            {
+                "name": "Node",
+                "inherits": "Object",
+                "properties": [],
+                "signals": [],
+                "methods": [
+                    {
+                        "name": "_process",
+                        "is_virtual": true,
+                        "arguments": [ { "name": "delta", "type": "float" } ]
+                    },
+                    {
+                        "name": "_input",
+                        "is_virtual": true,
+                        "arguments": [ { "name": "event", "type": "InputEvent" } ]
+                    },
+                    {
+                        "name": "_set",
+                        "is_virtual": true,
+                        "arguments": [
+                            { "name": "property", "type": "StringName" },
+                            { "name": "value", "type": "Variant" }
+                        ],
+                        "return_value": { "type": "bool" }
+                    },
+                    {
+                        "name": "_custom_virtual",
+                        "is_virtual": true,
+                        "arguments": [
+                            { "name": "items", "type": "Array" },
+                            { "name": "meta", "type": "Dictionary" },
+                            { "name": "obj", "type": "Object" }
+                        ]
+                    },
+                    {
+                        "name": "add_child",
+                        "is_virtual": false,
+                        "arguments": [ { "name": "node", "type": "Node" } ]
+                    },
+                    {
+                        "name": "set_time_scale",
+                        "is_virtual": false,
+                        "arguments": [ { "name": "scale", "type": "float" } ]
+                    },
+                    {
+                        "name": "set_name",
+                        "is_virtual": false,
+                        "arguments": [ { "name": "name", "type": "StringName" } ]
+                    }
+                ]
+            },
+            {
+                "name": "Control",
+                "inherits": "Node",
+                "properties": [],
+                "signals": [],
+                "methods": [
+                    {
+                        "name": "_gui_input",
+                        "is_virtual": true,
+                        "arguments": [ { "name": "event", "type": "InputEvent" } ]
+                    }
+                ]
+            }
+        ],
+        "singletons": [],
+        "utility_functions": [],
+        "global_constants": [],
+        "global_enums": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+
+    // Virtual methods emit narrow parameter types (safe to override with narrow or wide types)
+    assert!(stubs.contains("public function _process(float $delta): void {}"));
+    assert!(stubs.contains("public function _input(InputEvent $event): void {}"));
+    assert!(stubs.contains("public function _gui_input(InputEvent $event): void {}"));
+    assert!(stubs.contains("public function _set(StringName $property, mixed $value): bool {}"));
+    assert!(stubs.contains("public function _custom_virtual(GDArray $items, GDDictionary $meta, GDObject $obj): void {}"));
+
+    // Non-virtual methods keep ergonomic widened parameter types for callers
+    assert!(stubs.contains("public function add_child(?Node $node): void {}"));
+    assert!(stubs.contains("public function set_time_scale(float|int $scale): void {}"));
+    assert!(stubs.contains("public function set_name(string|StringName $name): void {}"));
+}
