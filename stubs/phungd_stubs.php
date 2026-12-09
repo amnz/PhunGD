@@ -114,10 +114,14 @@ final class OnReady
     }
 }
 
-#[Attribute(Attribute::TARGET_METHOD)]
+#[Attribute(Attribute::TARGET_METHOD | Attribute::TARGET_PROPERTY)]
 final class Signal
 {
-    public function __construct(?GDObject $object = null, string|StringName $signal = '')
+    /**
+     * As a Godot runtime constructor: `new Signal($object, 'signal_name')`.
+     * As a property attribute: `#[Signal]`, `#[Signal('arg: type', ...)]`, or `#[Signal(['arg' => 'type'])]`.
+     */
+    public function __construct(mixed ...$args)
     {
     }
 

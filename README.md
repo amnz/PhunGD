@@ -279,6 +279,9 @@ class StageCell extends Node2D
 
     #[Signal]
     public function cleared(int $stage_id): void {}
+
+    #[Signal('sfx_name: string', 'pitch_jitter: float')]
+    public Signal $sfx_requested;
 }
 ```
 
@@ -301,7 +304,21 @@ var cell_id: int = 0
 var hp: int = 100
 @onready var score_label: Label = %ScoreLabel
 signal cleared(stage_id: int)
+signal sfx_requested(sfx_name: String, pitch_jitter: float)
 ```
+
+### `#[Signal]` の使い分け（メソッド形式 vs `Signal` プロパティ形式）
+
+PhunGD ではシグナルを 2 通りの方法で宣言できます。用途に応じて使い分けてください。
+
+- **`emit` のみで事足りる場合 → メソッド形式（`#[Signal] public function ...`）**
+  - `$this->cleared($stage_id);` のようにメソッド呼び出しすると、トランスパイル時に `self.cleared.emit(stage_id)` へ自動展開されます（`$this->cleared(...)` も `self.cleared.emit` になります）。
+  - PHP メソッドの引数型がそのまま効くため、**VSCode（Intelephense）入力中でも引数の個数・型チェックがリアルタイムに機能**します。
+- **`connect` / `disconnect` / `await` など `emit` 以外も使いたい場合 → `Signal` プロパティ形式（`#[Signal(...)] public Signal $...;`）**
+  - 引数なしは `#[Signal] public Signal $board_cleared;`、引数ありは `#[Signal('sfx_name: string', 'pitch_jitter: float')]`（または `#[Signal(['sfx_name' => 'string', 'pitch_jitter' => 'float'])]`）と記述します。
+  - Godot 4 のファーストクラス `Signal` として、`$this->sfx_requested->emit('ui_click', 0.05)`・`$board->sfx_requested->connect($this->on_sfx(...))`・`await($board->sfx_requested)` が Intelephense エラーゼロでそのまま書けます。
+  - さらに、PhunGD トランスパイル時に `->emit(...)` の**引数個数・型不一致をコンパイルエラーとして静的検出**します。
+  - Godot 組み込みクラスのシグナル（`$button->pressed` / `$timer->timeout` / `$this->ready` 等）も `phungd gen-stubs` により `public Signal $...;` として自動スタブ生成されます。
 
 ---
 
