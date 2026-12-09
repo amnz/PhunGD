@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TraitDecl, TypeExpr, Visibility};
+use crate::ast::{
+    ClassMember, EnumBackingType, Expr, File, FileItem, TraitDecl, TypeExpr, Visibility,
+};
 use crate::error::TranspileError;
 use crate::godot_api::{GodotTypeIndex, is_default_builtin_value_type, parse_indexed_type};
 use crate::parse;
@@ -47,6 +49,7 @@ pub struct SymbolTable {
     pub class_traits: HashMap<String, Vec<String>>,
     pub class_methods: HashMap<(String, String), TypeExpr>,
     pub class_props: HashMap<(String, String), TypeExpr>,
+    pub class_consts: HashMap<(String, String), TypeExpr>,
     pub class_members: HashMap<(String, String), MemberAccessInfo>,
     pub utility_functions: HashMap<String, TypeExpr>,
     pub builtin_classes: HashSet<String>,
@@ -217,6 +220,36 @@ impl SymbolTable {
         None
     }
 
+    pub fn lookup_const_type(&self, class: &str, name: &str) -> Option<TypeExpr> {
+        let mut visited = HashSet::new();
+        self.lookup_const_type_rec(class, name, &mut visited)
+    }
+
+    fn lookup_const_type_rec(
+        &self,
+        owner: &str,
+        name: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<TypeExpr> {
+        if !visited.insert(owner.to_string()) {
+            return None;
+        }
+        if let Some(ty) = self.class_consts.get(&(owner.to_string(), name.to_string())) {
+            return Some(ty.clone());
+        }
+        if let Some(used_traits) = self.class_traits.get(owner) {
+            for t in used_traits {
+                if let Some(ty) = self.lookup_const_type_rec(t, name, visited) {
+                    return Some(ty);
+                }
+            }
+        }
+        if let Some(parent) = self.class_parents.get(owner) {
+            return self.lookup_const_type_rec(parent, name, visited);
+        }
+        None
+    }
+
     /// Collect all required methods for an interface, recursively including extended interfaces.
     pub fn all_interface_methods(&self, name: &str) -> Vec<InterfaceMethodSig> {
         let mut visited = HashSet::new();
@@ -327,6 +360,25 @@ impl SymbolTable {
                         .extend(tu.traits.iter().cloned());
                 }
                 ClassMember::Const(cn) => {
+                    let init_expr = cn
+                        .attributes
+                        .iter()
+                        .find(|a| a.name == "Init")
+                        .and_then(|a| a.args.first())
+                        .or(cn.value.as_ref());
+                    let doc_ty = cn.doc.as_ref().and_then(|d| d.find_var(&cn.name)).cloned();
+                    let explicit_non_array = cn
+                        .ty
+                        .as_ref()
+                        .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "array"))
+                        .cloned();
+                    let ty = doc_ty
+                        .or(explicit_non_array)
+                        .or_else(|| init_expr.and_then(infer_simple_const_expr_type));
+                    if let Some(t) = ty {
+                        self.class_consts
+                            .insert((owner_name.to_string(), cn.name.clone()), t);
+                    }
                     self.class_members.insert(
                         (owner_name.to_string(), cn.name.clone()),
                         MemberAccessInfo {
@@ -404,5 +456,39 @@ impl SymbolTable {
         let file = parse(source)?;
         self.register_file(&file);
         Ok(())
+    }
+}
+
+fn infer_simple_const_expr_type(expr: &Expr) -> Option<TypeExpr> {
+    match expr {
+        Expr::Int(_, _) => Some(TypeExpr::Named("int".to_string())),
+        Expr::Float(_, _) => Some(TypeExpr::Named("float".to_string())),
+        Expr::Str(_, _) => Some(TypeExpr::Named("string".to_string())),
+        Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
+        Expr::New { class, .. } => Some(TypeExpr::Named(class.clone())),
+        Expr::Call { callee, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if is_default_builtin_value_type(name) {
+                    return Some(TypeExpr::Named(name.clone()));
+                }
+            }
+            None
+        }
+        Expr::ArrayLit { items, .. } if !items.is_empty() && items.iter().all(|i| i.key.is_none()) => {
+            let first = infer_simple_const_expr_type(&items[0].value)?;
+            if items
+                .iter()
+                .skip(1)
+                .all(|i| infer_simple_const_expr_type(&i.value).as_ref() == Some(&first))
+            {
+                Some(TypeExpr::Generic {
+                    name: "GDArray".to_string(),
+                    args: vec![first],
+                })
+            } else {
+                Some(TypeExpr::Named("GDArray".to_string()))
+            }
+        }
+        _ => None,
     }
 }
