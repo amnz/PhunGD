@@ -703,7 +703,7 @@ class HexGrid extends Node2D
     assert!(gd.contains("var legacy: Vector2i = Vector2i(3, 4)"));
     // Engine classes still emit `.new(...)`
     assert!(gd.contains("var node: Node2D = Node2D.new()"));
-    assert!(gd.contains("var zero = Vector2.ZERO"));
+    assert!(gd.contains("var zero: Vector2 = Vector2.ZERO"));
     assert!(gd.contains("var sum_x = (pos + delta).x"));
 }
 
@@ -1210,4 +1210,93 @@ class BoardView extends Control
     // #[Init] without argument must fail
     let bad = "<?php class A { #[Init] public const X = null; }";
     assert!(transpile(bad).is_err());
+}
+
+#[test]
+fn infers_inherited_nullable_const_array_and_packed_array_receivers_for_builtin_ops() {
+    let index_json = r#"{
+        "godot_version": "Godot Engine v4.7.stable",
+        "builtin_classes": ["Vector2", "Vector2i", "Rect2", "Color", "PackedVector2Array"],
+        "parents": {
+            "CanvasItem": "Node",
+            "Control": "CanvasItem",
+            "Panel": "Control"
+        },
+        "utilities": {},
+        "props": {
+            "Control": { "size": "Vector2" },
+            "Rect2": { "size": "Vector2" }
+        },
+        "methods": {
+            "Control": { "get_rect": "Rect2" }
+        }
+    }"#;
+    let index = GodotTypeIndex::from_json(index_json).unwrap();
+
+    let consts_src = r#"<?php
+class HexConsts extends RefCounted
+{
+    #[Init([new Vector2(1.0, 0.0), new Vector2(0.0, 1.0)])]
+    public const array SHARED_HEX = [];
+}
+"#;
+
+    let view_src = r#"<?php
+class BoardView extends Control
+{
+    /** @var GDArray<Vector2> */
+    #[Init([new Vector2(1.0, 0.0), new Vector2(0.5, 0.866)])]
+    public const array UNIT_HEX = [];
+
+    #[Init([new Vector2(1.0, 0.0), new Vector2(0.5, 0.866)])]
+    public const array UNIT_HEX_NO_DOC = [];
+
+    public ?Panel $cal_streak_panel = null;
+
+    /**
+     * @param GDArray<Vector2> $vecs
+     * @param GDDictionary<string, Color> $colors
+     */
+    public function draw_hex(int $k, int $i, float $r, Vector2 $c, PackedVector2Array $pts, GDArray $vecs, GDDictionary $colors): void
+    {
+        $half = $this->size->mul(0.5);
+        $panel_half = $this->cal_streak_panel->size->mul(0.5);
+        $rect_half = $this->get_rect()->size->mul(0.5);
+        $u1 = self::UNIT_HEX[$k]->mul($r);
+        $u2 = self::UNIT_HEX_NO_DOC[$k]->mul($r);
+        $u3 = HexConsts::SHARED_HEX[$k]->mul($r);
+        $diff = $pts[$i]->sub($c);
+        $sum = $vecs[$i]->add($c);
+        $dim = $colors['bg']->mul(0.5);
+        $one2 = Vector2::ONE->mul(2.0);
+        foreach (self::UNIT_HEX as $v) {
+            $scaled = $v->mul($r);
+        }
+        foreach ($pts as $pt) {
+            $rel = $pt->sub($c);
+        }
+    }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.load_godot_type_index(&index);
+    symbols.register_source(consts_src).unwrap();
+    symbols.register_source(view_src).unwrap();
+
+    let gd = transpile_with_symbols(view_src, &symbols)
+        .expect("inherited, nullable, const array, and PackedVector2Array receivers should infer");
+
+    assert!(gd.contains("var half: Vector2 = self.size * 0.5"));
+    assert!(gd.contains("var panel_half: Vector2 = self.cal_streak_panel.size * 0.5"));
+    assert!(gd.contains("var rect_half: Vector2 = self.get_rect().size * 0.5"));
+    assert!(gd.contains("var u1: Vector2 = UNIT_HEX[k] * r"));
+    assert!(gd.contains("var u2: Vector2 = UNIT_HEX_NO_DOC[k] * r"));
+    assert!(gd.contains("var u3: Vector2 = HexConsts.SHARED_HEX[k] * r"));
+    assert!(gd.contains("var diff: Vector2 = pts[i] - c"));
+    assert!(gd.contains("var sum: Vector2 = vecs[i] + c"));
+    assert!(gd.contains("var dim: Color = colors[\"bg\"] * 0.5"));
+    assert!(gd.contains("var one2: Vector2 = Vector2.ONE * 2.0"));
+    assert!(gd.contains("for v: Vector2 in UNIT_HEX:\n\t\tvar scaled: Vector2 = v * r"));
+    assert!(gd.contains("for pt: Vector2 in pts:\n\t\tvar rel: Vector2 = pt - c"));
 }

@@ -387,11 +387,27 @@ impl Codegen {
                         .find(|a| a.name == "Init")
                         .and_then(|a| a.args.first())
                         .or(c.value.as_ref());
-                    let ty = resolve_member_type(
-                        c.ty.as_ref(),
-                        c.doc.as_ref().and_then(|d| d.find_var(&c.name)),
-                    )
-                    .or_else(|| init_expr.and_then(|v| self.infer_expr_type(v)));
+                    let doc_ty = c.doc.as_ref().and_then(|d| d.find_var(&c.name)).cloned();
+                    let explicit_non_array = c
+                        .ty
+                        .as_ref()
+                        .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "array"))
+                        .cloned();
+                    let ty = doc_ty
+                        .or(explicit_non_array)
+                        .or_else(|| {
+                            init_expr.and_then(|v| {
+                                if let Some(elem) = self.infer_iterable_element_type(v) {
+                                    Some(TypeExpr::Generic {
+                                        name: "GDArray".to_string(),
+                                        args: vec![elem],
+                                    })
+                                } else {
+                                    self.infer_expr_type(v)
+                                }
+                            })
+                        })
+                        .or_else(|| c.ty.clone());
                     if let Some(t) = ty {
                         self.const_types.insert(c.name.clone(), t);
                     }
@@ -1856,9 +1872,8 @@ impl Codegen {
         args: &[Expr],
         span: Span,
     ) -> Option<Expr> {
-        let Some(TypeExpr::Named(ref target_cls)) = self.infer_expr_type(target) else {
-            return None;
-        };
+        let target_ty = self.infer_expr_type(target)?;
+        let target_cls = unwrap_named_type(&target_ty)?;
         if !self.symbols.is_builtin_value_type(target_cls) {
             return None;
         }
@@ -1932,18 +1947,20 @@ impl Codegen {
         if has_placeholder(args) {
             // Support PFA on builtin operator methods (e.g. `$cur->add(?)` -> `(func(__p0): return cur + __p0)`)
             if args.len() == 1 && matches!(args[0], Expr::Placeholder(_)) {
-                if let Some(TypeExpr::Named(ref target_cls)) = self.infer_expr_type(target) {
-                    if self.symbols.is_builtin_value_type(target_cls) {
-                        if let Some((op_sym, prec)) = match method {
-                            "add" => Some(("+", bin_prec(BinaryOp::Add))),
-                            "sub" => Some(("-", bin_prec(BinaryOp::Sub))),
-                            "mul" => Some(("*", bin_prec(BinaryOp::Mul))),
-                            "div" => Some(("/", bin_prec(BinaryOp::Div))),
-                            "mod" => Some(("%", bin_prec(BinaryOp::Mod))),
-                            _ => None,
-                        } {
-                            let lhs = self.render_bin_operand(target, prec, false)?;
-                            return Ok(format!("(func(__p0): return {lhs} {op_sym} __p0)"));
+                if let Some(target_ty) = self.infer_expr_type(target) {
+                    if let Some(target_cls) = unwrap_named_type(&target_ty) {
+                        if self.symbols.is_builtin_value_type(target_cls) {
+                            if let Some((op_sym, prec)) = match method {
+                                "add" => Some(("+", bin_prec(BinaryOp::Add))),
+                                "sub" => Some(("-", bin_prec(BinaryOp::Sub))),
+                                "mul" => Some(("*", bin_prec(BinaryOp::Mul))),
+                                "div" => Some(("/", bin_prec(BinaryOp::Div))),
+                                "mod" => Some(("%", bin_prec(BinaryOp::Mod))),
+                                _ => None,
+                            } {
+                                let lhs = self.render_bin_operand(target, prec, false)?;
+                                return Ok(format!("(func(__p0): return {lhs} {op_sym} __p0)"));
+                            }
                         }
                     }
                 }
@@ -2203,6 +2220,7 @@ impl Codegen {
             Expr::Str(_, _) | Expr::InterpStr { .. } => Some(TypeExpr::Named("string".to_string())),
             Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
             Expr::Null(_) => None,
+            Expr::This(_) => self.current_class.clone().map(TypeExpr::Named),
             Expr::Var(name, _) => self.lookup_var_type(name).cloned(),
             Expr::Ident(name, _) if matches!(name.as_str(), "PI" | "TAU" | "INF" | "NAN") => {
                 Some(TypeExpr::Named("float".to_string()))
@@ -2231,9 +2249,11 @@ impl Codegen {
                 | BinaryOp::Shl
                 | BinaryOp::Shr => Some(TypeExpr::Named("int".to_string())),
                 BinaryOp::Mod => {
-                    if let Some(TypeExpr::Named(ref a)) = self.infer_expr_type(left) {
-                        if matches!(a.as_str(), "Vector2i" | "Vector3i" | "Vector4i") {
-                            return Some(TypeExpr::Named(a.clone()));
+                    if let Some(lt) = self.infer_expr_type(left) {
+                        if let Some(a) = unwrap_named_type(&lt) {
+                            if matches!(a, "Vector2i" | "Vector3i" | "Vector4i") {
+                                return Some(TypeExpr::Named(a.to_string()));
+                            }
                         }
                     }
                     Some(TypeExpr::Named("int".to_string()))
@@ -2241,29 +2261,20 @@ impl Codegen {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
                     let lt = self.infer_expr_type(left)?;
                     let rt = self.infer_expr_type(right)?;
-                    match (lt, rt) {
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
-                            if a == "int" && b == "int" =>
-                        {
-                            Some(TypeExpr::Named("int".to_string()))
-                        }
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
-                            if (a == "float" || b == "float")
-                                && (a == "int" || a == "float")
-                                && (b == "int" || b == "float") =>
-                        {
-                            Some(TypeExpr::Named("float".to_string()))
-                        }
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
-                            if *op == BinaryOp::Add && a == "string" && b == "string" =>
-                        {
-                            Some(TypeExpr::Named("string".to_string()))
-                        }
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b)) => {
-                            infer_builtin_binary_type(*op, a, b, &self.symbols)
-                                .map(|n| TypeExpr::Named(n.to_string()))
-                        }
-                        _ => None,
+                    let a = unwrap_named_type(&lt)?;
+                    let b = unwrap_named_type(&rt)?;
+                    if a == "int" && b == "int" {
+                        Some(TypeExpr::Named("int".to_string()))
+                    } else if (a == "float" || b == "float")
+                        && (a == "int" || a == "float")
+                        && (b == "int" || b == "float")
+                    {
+                        Some(TypeExpr::Named("float".to_string()))
+                    } else if *op == BinaryOp::Add && a == "string" && b == "string" {
+                        Some(TypeExpr::Named("string".to_string()))
+                    } else {
+                        infer_builtin_binary_type(*op, a, b, &self.symbols)
+                            .map(|n| TypeExpr::Named(n.to_string()))
                     }
                 }
             },
@@ -2330,7 +2341,12 @@ impl Codegen {
                     if let Some(ret) = self.method_return_types.get(method) {
                         return Some(ret.clone());
                     }
-                } else if let Some(TypeExpr::Named(ref target_cls)) = target_ty {
+                    if let Some(cur) = self.current_class.as_deref() {
+                        if let Some(ret) = self.symbols.lookup_method_return(cur, method) {
+                            return Some(ret);
+                        }
+                    }
+                } else if let Some(target_cls) = target_ty.as_ref().and_then(unwrap_named_type) {
                     if let Some(ret) = self.symbols.lookup_method_return(target_cls, method) {
                         return Some(ret);
                     }
@@ -2395,11 +2411,25 @@ impl Codegen {
                     _ => None,
                 }
             }
+            Expr::Index { target, .. } => {
+                if matches!(target.as_ref(), Expr::ArrayLit { .. }) {
+                    self.infer_iterable_element_type(target)
+                } else {
+                    self.infer_expr_type(target)
+                        .as_ref()
+                        .and_then(indexed_element_type)
+                }
+            }
             Expr::PropAccess { target, prop, .. } => {
                 if matches!(target.as_ref(), Expr::This(_)) {
-                    self.prop_types.get(prop).cloned()
-                } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
-                    self.symbols.lookup_prop_type(&target_cls, prop)
+                    self.prop_types.get(prop).cloned().or_else(|| {
+                        self.current_class
+                            .as_deref()
+                            .and_then(|cls| self.symbols.lookup_prop_type(cls, prop))
+                    })
+                } else if let Some(target_ty) = self.infer_expr_type(target) {
+                    unwrap_named_type(&target_ty)
+                        .and_then(|target_cls| self.symbols.lookup_prop_type(target_cls, prop))
                 } else {
                     None
                 }
@@ -2409,12 +2439,31 @@ impl Codegen {
                     .const_types
                     .get(member)
                     .or_else(|| self.prop_types.get(member))
-                    .cloned(),
+                    .cloned()
+                    .or_else(|| {
+                        self.current_class.as_deref().and_then(|cls| {
+                            self.symbols
+                                .lookup_const_type(cls, member)
+                                .or_else(|| self.symbols.lookup_prop_type(cls, member))
+                        })
+                    }),
                 Expr::Ident(cls, _) => {
                     if self.symbols.get_enum(cls).is_some() {
                         Some(TypeExpr::Named(cls.clone()))
+                    } else if let Some(t) = self
+                        .symbols
+                        .lookup_const_type(cls, member)
+                        .or_else(|| self.symbols.lookup_prop_type(cls, member))
+                    {
+                        Some(t)
+                    } else if self.symbols.is_builtin_value_type(cls) {
+                        if member.starts_with("AXIS_") || member.starts_with("PLANE_") {
+                            Some(TypeExpr::Named("int".to_string()))
+                        } else {
+                            Some(TypeExpr::Named(cls.clone()))
+                        }
                     } else {
-                        self.symbols.lookup_prop_type(cls, member)
+                        None
                     }
                 }
                 _ => None,
@@ -2492,8 +2541,11 @@ impl Codegen {
                     return Some(first);
                 }
             }
+            return None;
         }
-        None
+        self.infer_expr_type(iter)
+            .as_ref()
+            .and_then(indexed_element_type)
     }
 
     // =========================================================================
@@ -2510,10 +2562,13 @@ impl Codegen {
         if matches!(target, Expr::This(_)) {
             return Ok(());
         }
-        let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) else {
+        let Some(target_ty) = self.infer_expr_type(target) else {
             return Ok(());
         };
-        self.check_class_member_visibility(&target_cls, member, is_write, span)
+        let Some(target_cls) = unwrap_named_type(&target_ty) else {
+            return Ok(());
+        };
+        self.check_class_member_visibility(target_cls, member, is_write, span)
     }
 
     fn check_class_member_visibility(
@@ -2882,6 +2937,61 @@ fn is_gd_reserved_keyword(name: &str) -> bool {
             | "breakpoint"
             | "void"
     )
+}
+
+fn unwrap_named_type(ty: &TypeExpr) -> Option<&str> {
+    match ty {
+        TypeExpr::Named(n) => Some(n.as_str()),
+        TypeExpr::Generic { name, .. } => Some(name.as_str()),
+        TypeExpr::Nullable(inner) => unwrap_named_type(inner),
+        TypeExpr::Union(items) => {
+            let non_null: Vec<&TypeExpr> = items
+                .iter()
+                .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "null"))
+                .collect();
+            if non_null.len() == 1 {
+                unwrap_named_type(non_null[0])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn indexed_element_type(ty: &TypeExpr) -> Option<TypeExpr> {
+    match ty {
+        TypeExpr::Nullable(inner) => indexed_element_type(inner),
+        TypeExpr::Union(items) => {
+            let non_null: Vec<&TypeExpr> = items
+                .iter()
+                .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "null"))
+                .collect();
+            if non_null.len() == 1 {
+                indexed_element_type(non_null[0])
+            } else {
+                None
+            }
+        }
+        TypeExpr::Generic { name, args } => match name.as_str() {
+            "GDArray" if args.len() == 1 => Some(args[0].clone()),
+            "GDDictionary" if args.len() == 2 => Some(args[1].clone()),
+            _ => None,
+        },
+        TypeExpr::Named(n) => match n.as_str() {
+            "PackedVector2Array" => Some(TypeExpr::Named("Vector2".to_string())),
+            "PackedVector3Array" => Some(TypeExpr::Named("Vector3".to_string())),
+            "PackedVector4Array" => Some(TypeExpr::Named("Vector4".to_string())),
+            "PackedColorArray" => Some(TypeExpr::Named("Color".to_string())),
+            "PackedStringArray" => Some(TypeExpr::Named("string".to_string())),
+            "PackedByteArray" | "PackedInt32Array" | "PackedInt64Array" => {
+                Some(TypeExpr::Named("int".to_string()))
+            }
+            "PackedFloat32Array" | "PackedFloat64Array" => {
+                Some(TypeExpr::Named("float".to_string()))
+            }
+            _ => None,
+        },
+    }
 }
 
 fn infer_builtin_binary_type<'a>(
