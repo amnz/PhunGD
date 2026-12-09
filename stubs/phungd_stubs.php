@@ -236,10 +236,86 @@ function npath(string $path): string
 
 /**
  * Transpiles to GDScript `preload("res://...")`.
+ * Returns `mixed` so it can be assigned to any Resource subclass (Texture2D, PackedScene, etc.) without IDE type errors.
  */
-function preload(string $path): Resource
+function preload(string $path): mixed
 {
-    return new Resource();
+    return null;
+}
+
+// ============================================================================
+// @GDScript Built-in Constants & Functions (not exported in extension_api.json)
+// ============================================================================
+
+const PI = 3.141592653589793;
+const TAU = 6.283185307179586;
+
+/**
+ * Loads a resource from the filesystem located at `$path` (GDScript `@GDScript.load`).
+ * Returns `mixed` so it can be assigned to any Resource subclass (Texture2D, PackedScene, AudioStream, etc.) without IDE type errors.
+ */
+function load(string $path): mixed
+{
+    return null;
+}
+
+function len(mixed $var): int
+{
+    return 0;
+}
+
+function char(int $char): string
+{
+    return '';
+}
+
+function is_instance_of(mixed $value, mixed $type): bool
+{
+    return false;
+}
+
+function type_exists(string|StringName $type): bool
+{
+    return false;
+}
+
+function Color8(int $r8, int $g8, int $b8, int $a8 = 255): Color
+{
+    return new Color();
+}
+
+/**
+ * @return GDArray<GDDictionary<string, mixed>>
+ */
+function get_stack(): GDArray
+{
+    return new GDArray();
+}
+
+function print_stack(): void
+{
+}
+
+function print_debug(mixed ...$args): void
+{
+}
+
+function dict_to_inst(GDDictionary|array $dictionary): ?GDObject
+{
+    return null;
+}
+
+/**
+ * @return GDDictionary<string, mixed>
+ */
+function inst_to_dict(GDObject $instance): GDDictionary
+{
+    return new GDDictionary();
+}
+
+function convert(mixed $what, int $type): mixed
+{
+    return $what;
 }
 
 /**
