@@ -1300,3 +1300,162 @@ class BoardView extends Control
     assert!(gd.contains("for v: Vector2 in UNIT_HEX:\n\t\tvar scaled: Vector2 = v * r"));
     assert!(gd.contains("for pt: Vector2 in pts:\n\t\tvar rel: Vector2 = pt - c"));
 }
+
+#[test]
+fn transpiles_nullable_enums_and_backed_unit_enum_interop() {
+    let int_enum_src = r#"<?php
+enum CellState: int
+{
+    case EMPTY = 0;
+    case FILL = 1;
+    case CROSS = 2;
+
+    public static function next_value(int $raw): int
+    {
+        $cur = self::from($raw);
+        $fallback = self::tryFrom($raw) ?? self::EMPTY;
+        $count = self::cases()->size();
+        return ($cur->value + $fallback->value + self::CROSS->value) % $count;
+    }
+}
+"#;
+
+    let str_enum_src = r#"<?php
+enum ThemeMode: string
+{
+    case LIGHT = 'light';
+    case DARK = 'dark';
+}
+"#;
+
+    let pure_enum_src = r#"<?php
+enum Direction
+{
+    case UP;
+    case DOWN;
+}
+"#;
+
+    let consumer_src = r#"<?php
+class BoardInput extends RefCounted
+{
+    public CellState $default_state = CellState::CROSS;
+    public ?CellState $drag_target_state = null;
+    public CellState|null $alt_state = null;
+    public ?ThemeMode $theme = null;
+    public ?Direction $facing = null;
+
+    public function set_drag(?CellState $state = null): ?CellState
+    {
+        $this->drag_target_state = $state;
+        return $this->drag_target_state;
+    }
+
+    public function demo(int $raw, bool $flag, string $theme_raw): void
+    {
+        $resolved = $this->drag_target_state ?? CellState::EMPTY;
+        $v_cur = $this->default_state->value;
+        $v_null = $this->drag_target_state->value;
+        $v_const = CellState::CROSS->value;
+        $v_expr = ($flag ? CellState::FILL : CellState::CROSS)->value + 1;
+        $v_res = $resolved->value;
+        $n_cur = $this->default_state->name;
+
+        $from_int = CellState::from($raw);
+        $try_int = CellState::tryFrom($raw);
+        $all_cells = CellState::cases();
+        foreach (CellState::cases() as $st) {
+            $sv = $st->value;
+            $sn = $st->name;
+        }
+
+        $piped_from = $raw |> CellState::from(...);
+        $piped_try = $raw |> CellState::tryFrom(...);
+        $try_cb = CellState::tryFrom(...);
+
+        $t_from = ThemeMode::from($theme_raw);
+        $t_try = ThemeMode::tryFrom($theme_raw);
+        $t_val = $t_from->value;
+        $t_name = $t_from->name;
+        $t_all = ThemeMode::cases();
+
+        $d_all = Direction::cases();
+        $d_name = Direction::UP->name;
+    }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(int_enum_src).unwrap();
+    symbols.register_source(str_enum_src).unwrap();
+    symbols.register_source(pure_enum_src).unwrap();
+    symbols.register_source(consumer_src).unwrap();
+
+    // 1. Int-backed enum emission
+    let int_gd = transpile_with_symbols(int_enum_src, &symbols).expect("int enum should transpile");
+    assert!(int_gd.contains("static func cases() -> Array[Type]:\n\treturn [EMPTY, FILL, CROSS]"));
+    assert!(int_gd.contains("static func from(value: int) -> Type:\n\tassert(Type.values().has(value), \"Invalid CellState value: %s\" % [value])\n\treturn value as Type"));
+    assert!(int_gd.contains("static func try_from(value: int):\n\treturn value as Type if Type.values().has(value) else null"));
+    assert!(int_gd.contains("var cur: CellState.Type = from(raw)"));
+    assert!(int_gd.contains("var fallback: CellState.Type = ((func(__v): return __v if __v != null else EMPTY).call(try_from(raw)))")
+        || int_gd.contains("var fallback: CellState.Type = (func(__v): return __v if __v != null else EMPTY).call(try_from(raw))"));
+    assert!(int_gd.contains("var count: int = cases().size()"));
+    assert!(int_gd.contains("return (cur + fallback + CROSS) % count"));
+
+    // 2. String-backed enum emission
+    let str_gd = transpile_with_symbols(str_enum_src, &symbols).expect("string enum should transpile");
+    assert!(str_gd.contains("const LIGHT: String = \"light\""));
+    assert!(str_gd.contains("const _CASE_NAMES: Dictionary = {\n\tLIGHT: \"LIGHT\",\n\tDARK: \"DARK\",\n}"));
+    assert!(str_gd.contains("static func cases() -> Array[String]:\n\treturn [LIGHT, DARK]"));
+    assert!(str_gd.contains("static func from(value: String) -> String:\n\tassert(_CASE_NAMES.has(value), \"Invalid ThemeMode value: %s\" % [value])\n\treturn value"));
+    assert!(str_gd.contains("static func try_from(value: String):\n\treturn value if _CASE_NAMES.has(value) else null"));
+
+    // 3. Pure unit enum emission (cases() only, no from/try_from)
+    let pure_gd = transpile_with_symbols(pure_enum_src, &symbols).expect("pure enum should transpile");
+    assert!(pure_gd.contains("static func cases() -> Array[Type]:\n\treturn [UP, DOWN]"));
+    assert!(!pure_gd.contains("static func from("));
+    assert!(!pure_gd.contains("static func try_from("));
+
+    // 4. Consumer: nullable erasure + BackedEnum/UnitEnum interop
+    let gd = transpile_with_symbols(consumer_src, &symbols).expect("consumer should transpile");
+    assert!(gd.contains("var default_state: CellState.Type = CellState.CROSS"));
+    assert!(gd.contains("var drag_target_state = null"));
+    assert!(gd.contains("var alt_state = null"));
+    assert!(gd.contains("var theme = null"));
+    assert!(gd.contains("var facing = null"));
+    assert!(gd.contains("func set_drag(state = null):"));
+    assert!(gd.contains("var resolved: CellState.Type = (self.drag_target_state if self.drag_target_state != null else CellState.EMPTY)"));
+    assert!(gd.contains("var v_cur: int = self.default_state"));
+    assert!(gd.contains("var v_null: int = self.drag_target_state"));
+    assert!(gd.contains("var v_const: int = CellState.CROSS"));
+    assert!(gd.contains("var v_expr: int = (CellState.FILL if flag else CellState.CROSS) + 1"));
+    assert!(gd.contains("var v_res: int = resolved"));
+    assert!(gd.contains("var n_cur: String = str(CellState.Type.find_key(self.default_state))"));
+    assert!(gd.contains("var from_int: CellState.Type = CellState.from(raw)"));
+    assert!(gd.contains("var try_int = CellState.try_from(raw)"));
+    assert!(gd.contains("var all_cells: Array[CellState.Type] = CellState.cases()"));
+    assert!(gd.contains("for st: CellState.Type in CellState.cases():\n\t\tvar sv: int = st\n\t\tvar sn: String = str(CellState.Type.find_key(st))"));
+    assert!(gd.contains("var piped_from: CellState.Type = CellState.from(raw)"));
+    assert!(gd.contains("var piped_try = CellState.try_from(raw)"));
+    assert!(gd.contains("var try_cb: Callable = CellState.try_from"));
+    assert!(gd.contains("var t_from: String = ThemeMode.from(theme_raw)"));
+    assert!(gd.contains("var t_try = ThemeMode.try_from(theme_raw)"));
+    assert!(gd.contains("var t_val: String = t_from"));
+    assert!(gd.contains("var t_name: String = ThemeMode._CASE_NAMES.get(t_from, \"\")"));
+    assert!(gd.contains("var t_all: Array[String] = ThemeMode.cases()"));
+    assert!(gd.contains("var d_all: Array[Direction.Type] = Direction.cases()"));
+    assert!(gd.contains("var d_name: String = str(Direction.Type.find_key(Direction.UP))"));
+
+    // 5. Pure enum rejects ->value, ::from(), ::tryFrom()
+    let bad_value = "<?php class Bad { public function f(Direction $d): int { return $d->value; } }";
+    assert!(transpile_with_symbols(bad_value, &symbols).is_err());
+
+    let bad_from = "<?php class Bad { public function f(): Direction { return Direction::from(0); } }";
+    assert!(transpile_with_symbols(bad_from, &symbols).is_err());
+
+    let bad_try_from = "<?php class Bad { public function f(): ?Direction { return Direction::tryFrom(0); } }";
+    assert!(transpile_with_symbols(bad_try_from, &symbols).is_err());
+
+    let bad_fcc = "<?php class Bad { public function f(): callable { return Direction::tryFrom(...); } }";
+    assert!(transpile_with_symbols(bad_fcc, &symbols).is_err());
+}

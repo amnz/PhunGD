@@ -327,6 +327,9 @@ impl Codegen {
         self.out.push_str(&format!("class_name {}\n", e.name));
         self.out.push_str("extends RefCounted\n");
 
+        let case_names: Vec<&str> = e.cases.iter().map(|c| c.name.as_str()).collect();
+        let cases_list = case_names.join(", ");
+
         match e.backing_type {
             None | Some(EnumBackingType::Int) => {
                 self.out.push_str("\nenum Type {\n");
@@ -347,6 +350,20 @@ impl Codegen {
                             .push_str(&format!("const {} := Type.{}\n", case.name, case.name));
                     }
                 }
+
+                self.out.push_str(&format!(
+                    "\n\nstatic func cases() -> Array[Type]:\n\treturn [{cases_list}]\n"
+                ));
+
+                if matches!(e.backing_type, Some(EnumBackingType::Int)) {
+                    self.out.push_str(&format!(
+                        "\n\nstatic func from(value: int) -> Type:\n\tassert(Type.values().has(value), \"Invalid {} value: %s\" % [value])\n\treturn value as Type\n",
+                        e.name
+                    ));
+                    self.out.push_str(
+                        "\n\nstatic func try_from(value: int):\n\treturn value as Type if Type.values().has(value) else null\n",
+                    );
+                }
             }
             Some(EnumBackingType::String) => {
                 if !e.cases.is_empty() {
@@ -366,6 +383,28 @@ impl Codegen {
                             .push_str(&format!("const {}: String = {rendered}\n", case.name));
                     }
                 }
+
+                if e.cases.is_empty() {
+                    self.out.push_str("\nconst _CASE_NAMES: Dictionary = {}\n");
+                } else {
+                    self.out.push_str("\nconst _CASE_NAMES: Dictionary = {\n");
+                    for case in &e.cases {
+                        self.out
+                            .push_str(&format!("\t{}: \"{}\",\n", case.name, case.name));
+                    }
+                    self.out.push_str("}\n");
+                }
+
+                self.out.push_str(&format!(
+                    "\n\nstatic func cases() -> Array[String]:\n\treturn [{cases_list}]\n"
+                ));
+                self.out.push_str(&format!(
+                    "\n\nstatic func from(value: String) -> String:\n\tassert(_CASE_NAMES.has(value), \"Invalid {} value: %s\" % [value])\n\treturn value\n",
+                    e.name
+                ));
+                self.out.push_str(
+                    "\n\nstatic func try_from(value: String):\n\treturn value if _CASE_NAMES.has(value) else null\n",
+                );
             }
         }
 
@@ -1456,6 +1495,37 @@ impl Codegen {
             }
             Expr::PropAccess { target, prop, span } => {
                 self.check_prop_access_visibility(target, prop, false, *span)?;
+                if prop == "value" || prop == "name" {
+                    if let Some(target_ty) = self.infer_expr_type(target) {
+                        if let Some(enum_name) = unwrap_named_type(&target_ty) {
+                            if let Some(enum_kind) = self.symbols.get_enum(enum_name) {
+                                if prop == "value" {
+                                    return match enum_kind {
+                                        EnumKind::Int | EnumKind::String => {
+                                            self.render_postfix_target(target)
+                                        }
+                                        EnumKind::Pure => Err(TranspileError::codegen(
+                                            format!(
+                                                "Unit enum `{enum_name}` does not have a `->value` property"
+                                            ),
+                                            Some(*span),
+                                        )),
+                                    };
+                                } else {
+                                    let t = self.render_expr(target, None)?;
+                                    return match enum_kind {
+                                        EnumKind::Pure | EnumKind::Int => {
+                                            Ok(format!("str({enum_name}.Type.find_key({t}))"))
+                                        }
+                                        EnumKind::String => {
+                                            Ok(format!("{enum_name}._CASE_NAMES.get({t}, \"\")"))
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
                 let t = self.render_postfix_target(target)?;
                 Ok(format!("{t}.{prop}"))
             }
@@ -1479,17 +1549,20 @@ impl Codegen {
                 class,
                 member,
                 span,
-            } => match class.as_ref() {
-                Expr::SelfRef(_) => Ok(member.clone()),
-                Expr::ParentRef(_) => Ok(format!("super.{member}")),
-                other => {
-                    if let Expr::Ident(cls_name, _) = other {
-                        self.check_class_member_visibility(cls_name, member, false, *span)?;
+            } => {
+                let effective_member = self.resolve_enum_static_member(class, member, *span)?;
+                match class.as_ref() {
+                    Expr::SelfRef(_) => Ok(effective_member.to_string()),
+                    Expr::ParentRef(_) => Ok(format!("super.{effective_member}")),
+                    other => {
+                        if let Expr::Ident(cls_name, _) = other {
+                            self.check_class_member_visibility(cls_name, member, false, *span)?;
+                        }
+                        let c = self.render_expr(other, None)?;
+                        Ok(format!("{c}.{effective_member}"))
                     }
-                    let c = self.render_expr(other, None)?;
-                    Ok(format!("{c}.{member}"))
                 }
-            },
+            }
             Expr::StaticCall {
                 class,
                 method,
@@ -1499,21 +1572,22 @@ impl Codegen {
                 if let Expr::Ident(cls_name, _) = class.as_ref() {
                     self.check_class_member_visibility(cls_name, method, false, *span)?;
                 }
+                let effective_method = self.resolve_enum_static_member(class, method, *span)?;
                 if has_placeholder(args) {
                     let target_prefix = match class.as_ref() {
-                        Expr::SelfRef(_) => method.clone(),
-                        Expr::ParentRef(_) => format!("super.{method}"),
-                        other => format!("{}.{method}", self.render_expr(other, None)?),
+                        Expr::SelfRef(_) => effective_method.to_string(),
+                        Expr::ParentRef(_) => format!("super.{effective_method}"),
+                        other => format!("{}.{effective_method}", self.render_expr(other, None)?),
                     };
                     return self.render_pfa(&target_prefix, args);
                 }
                 let rendered_args = self.render_args(args)?;
                 match class.as_ref() {
-                    Expr::SelfRef(_) => Ok(format!("{method}({rendered_args})")),
-                    Expr::ParentRef(_) => Ok(format!("super.{method}({rendered_args})")),
+                    Expr::SelfRef(_) => Ok(format!("{effective_method}({rendered_args})")),
+                    Expr::ParentRef(_) => Ok(format!("super.{effective_method}({rendered_args})")),
                     other => {
                         let c = self.render_expr(other, None)?;
-                        Ok(format!("{c}.{method}({rendered_args})"))
+                        Ok(format!("{c}.{effective_method}({rendered_args})"))
                     }
                 }
             }
@@ -2297,6 +2371,17 @@ impl Codegen {
                     None
                 }
             }
+            Expr::Coalesce { left, right, .. } => {
+                let lt = self.infer_expr_type(left)?;
+                let rt = self.infer_expr_type(right)?;
+                if unwrap_named_type(&lt).is_some()
+                    && unwrap_named_type(&lt) == unwrap_named_type(&rt)
+                {
+                    Some(rt)
+                } else {
+                    None
+                }
+            }
             Expr::Call { callee, args, .. } => {
                 if has_placeholder(args) {
                     return Some(TypeExpr::Named("Callable".to_string()));
@@ -2405,6 +2490,9 @@ impl Codegen {
                 if has_placeholder(args) {
                     return Some(TypeExpr::Named("Callable".to_string()));
                 }
+                if let Some(ty) = self.infer_enum_static_method_return(class, method) {
+                    return Some(ty);
+                }
                 match class.as_ref() {
                     Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
                     Expr::Ident(cls, _) => self.symbols.lookup_method_return(cls, method),
@@ -2428,25 +2516,45 @@ impl Codegen {
                             .and_then(|cls| self.symbols.lookup_prop_type(cls, prop))
                     })
                 } else if let Some(target_ty) = self.infer_expr_type(target) {
-                    unwrap_named_type(&target_ty)
-                        .and_then(|target_cls| self.symbols.lookup_prop_type(target_cls, prop))
+                    if let Some(target_cls) = unwrap_named_type(&target_ty) {
+                        if let Some(enum_kind) = self.symbols.get_enum(target_cls) {
+                            return match prop.as_str() {
+                                "value" => match enum_kind {
+                                    EnumKind::Int => Some(TypeExpr::Named("int".to_string())),
+                                    EnumKind::String => Some(TypeExpr::Named("string".to_string())),
+                                    EnumKind::Pure => None,
+                                },
+                                "name" => Some(TypeExpr::Named("string".to_string())),
+                                _ => None,
+                            };
+                        }
+                        self.symbols.lookup_prop_type(target_cls, prop)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             }
             Expr::StaticAccess { class, member, .. } => match class.as_ref() {
-                Expr::SelfRef(_) => self
-                    .const_types
-                    .get(member)
-                    .or_else(|| self.prop_types.get(member))
-                    .cloned()
-                    .or_else(|| {
-                        self.current_class.as_deref().and_then(|cls| {
-                            self.symbols
-                                .lookup_const_type(cls, member)
-                                .or_else(|| self.symbols.lookup_prop_type(cls, member))
+                Expr::SelfRef(_) => {
+                    if let Some(cur) = self.current_class.as_deref() {
+                        if self.symbols.get_enum(cur).is_some() {
+                            return Some(TypeExpr::Named(cur.to_string()));
+                        }
+                    }
+                    self.const_types
+                        .get(member)
+                        .or_else(|| self.prop_types.get(member))
+                        .cloned()
+                        .or_else(|| {
+                            self.current_class.as_deref().and_then(|cls| {
+                                self.symbols
+                                    .lookup_const_type(cls, member)
+                                    .or_else(|| self.symbols.lookup_prop_type(cls, member))
+                            })
                         })
-                    }),
+                }
                 Expr::Ident(cls, _) => {
                     if self.symbols.get_enum(cls).is_some() {
                         Some(TypeExpr::Named(cls.clone()))
@@ -2479,26 +2587,40 @@ impl Codegen {
                         None
                     }
                 }
-                Expr::StaticCall { class, method, .. } => match class.as_ref() {
-                    Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
-                    Expr::Ident(cls, _) => {
-                        self.symbols.class_methods.get(&(cls.clone(), method.clone())).cloned()
+                Expr::StaticCall { class, method, .. } => {
+                    if let Some(ty) = self.infer_enum_static_method_return(class, method) {
+                        return Some(ty);
                     }
-                    _ => None,
-                },
+                    match class.as_ref() {
+                        Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
+                        Expr::Ident(cls, _) => self
+                            .symbols
+                            .class_methods
+                            .get(&(cls.clone(), method.clone()))
+                            .cloned(),
+                        _ => None,
+                    }
+                }
                 Expr::FirstClassCallable { target, .. } => match target.as_ref() {
                     Expr::PropAccess { target: obj, prop, .. }
                         if matches!(obj.as_ref(), Expr::This(_)) =>
                     {
                         self.method_return_types.get(prop).cloned()
                     }
-                    Expr::StaticAccess { class, member, .. } => match class.as_ref() {
-                        Expr::SelfRef(_) => self.method_return_types.get(member).cloned(),
-                        Expr::Ident(cls, _) => {
-                            self.symbols.class_methods.get(&(cls.clone(), member.clone())).cloned()
+                    Expr::StaticAccess { class, member, .. } => {
+                        if let Some(ty) = self.infer_enum_static_method_return(class, member) {
+                            return Some(ty);
                         }
-                        _ => None,
-                    },
+                        match class.as_ref() {
+                            Expr::SelfRef(_) => self.method_return_types.get(member).cloned(),
+                            Expr::Ident(cls, _) => self
+                                .symbols
+                                .class_methods
+                                .get(&(cls.clone(), member.clone()))
+                                .cloned(),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 },
                 Expr::ArrowFn { return_type, .. } => return_type.clone(),
@@ -2525,6 +2647,56 @@ impl Codegen {
             }
             Expr::New { class, .. } => Some(TypeExpr::Named(class.clone())),
             Expr::InstanceOf { .. } => Some(TypeExpr::Named("bool".to_string())),
+            _ => None,
+        }
+    }
+
+    fn resolve_enum_target<'a>(&'a self, class: &'a Expr) -> Option<(&'a str, EnumKind)> {
+        match class {
+            Expr::Ident(cls, _) => self.symbols.get_enum(cls).map(|k| (cls.as_str(), k)),
+            Expr::SelfRef(_) => self
+                .current_class
+                .as_deref()
+                .and_then(|cls| self.symbols.get_enum(cls).map(|k| (cls, k))),
+            _ => None,
+        }
+    }
+
+    fn resolve_enum_static_member<'a>(
+        &self,
+        class: &Expr,
+        member: &'a str,
+        span: Span,
+    ) -> Result<&'a str, TranspileError> {
+        if let Some((enum_name, enum_kind)) = self.resolve_enum_target(class) {
+            if matches!(member, "from" | "tryFrom") {
+                if enum_kind == EnumKind::Pure {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Unit enum `{enum_name}` does not support `::{member}()` (only backed enums do)"
+                        ),
+                        Some(span),
+                    ));
+                }
+                if member == "tryFrom" {
+                    return Ok("try_from");
+                }
+            }
+        }
+        Ok(member)
+    }
+
+    fn infer_enum_static_method_return(&self, class: &Expr, method: &str) -> Option<TypeExpr> {
+        let (enum_name, enum_kind) = self.resolve_enum_target(class)?;
+        match method {
+            "from" if enum_kind != EnumKind::Pure => Some(TypeExpr::Named(enum_name.to_string())),
+            "tryFrom" if enum_kind != EnumKind::Pure => Some(TypeExpr::Nullable(Box::new(
+                TypeExpr::Named(enum_name.to_string()),
+            ))),
+            "cases" => Some(TypeExpr::Generic {
+                name: "GDArray".to_string(),
+                args: vec![TypeExpr::Named(enum_name.to_string())],
+            }),
             _ => None,
         }
     }
@@ -3063,6 +3235,7 @@ fn is_gd_non_nullable(ty: &TypeExpr, symbols: &SymbolTable) -> bool {
         TypeExpr::Named(n)
             if matches!(n.as_str(), "int" | "float" | "bool" | "string" | "mixed")
                 || symbols.is_builtin_value_type(n)
+                || symbols.get_enum(n).is_some()
     )
 }
 
