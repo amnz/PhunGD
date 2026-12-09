@@ -471,9 +471,14 @@ impl GodotApi {
         };
 
         for u in &self.utility_functions {
-            if let Some(ref rt) = u.return_type {
-                if let Some(mapped) = normalize_godot_type_for_phungd(rt) {
-                    idx.utilities.insert(u.name.clone(), mapped);
+            match u.return_type.as_deref() {
+                None | Some("void") => {
+                    idx.utilities.insert(u.name.clone(), "void".to_string());
+                }
+                Some(rt) => {
+                    if let Some(mapped) = normalize_godot_type_for_phungd(rt) {
+                        idx.utilities.insert(u.name.clone(), mapped);
+                    }
                 }
             }
         }
@@ -490,9 +495,14 @@ impl GodotApi {
 
             let mut m_map = BTreeMap::new();
             for m in &cls.methods {
-                if let Some(ref rt) = m.return_type {
-                    if let Some(mapped) = normalize_godot_type_for_phungd(rt) {
-                        m_map.insert(m.name.clone(), mapped);
+                match m.return_type.as_deref() {
+                    None | Some("void") => {
+                        m_map.insert(m.name.clone(), "void".to_string());
+                    }
+                    Some(rt) => {
+                        if let Some(mapped) = normalize_godot_type_for_phungd(rt) {
+                            m_map.insert(m.name.clone(), mapped);
+                        }
                     }
                 }
             }
