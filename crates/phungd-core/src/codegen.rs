@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::error::{Span, TranspileError};
-use crate::symbols::{EnumKind, SymbolTable};
+use crate::symbols::{EnumKind, SignalParamInfo, SignalSig, SymbolTable, parse_signal_attr_params};
 
 pub struct Codegen {
     out: String,
@@ -137,6 +137,7 @@ impl Codegen {
         for m in &class.members {
             match m {
                 ClassMember::Const(_) => final_consts.push(m.clone()),
+                ClassMember::Property(p) if is_signal_property(p) => final_signals.push(m.clone()),
                 ClassMember::Property(_) => final_props.push(m.clone()),
                 ClassMember::Method(md) if is_signal_method(md) => final_signals.push(m.clone()),
                 ClassMember::Method(_) => final_methods.push(m.clone()),
@@ -245,7 +246,11 @@ impl Codegen {
                         ));
                     }
                     seen_props.insert(p.name.clone(), trait_name.to_string());
-                    out_props.push(member.clone());
+                    if is_signal_property(p) {
+                        out_signals.push(member.clone());
+                    } else {
+                        out_props.push(member.clone());
+                    }
                 }
                 ClassMember::Method(m) => {
                     if own_methods.contains(&m.name) {
@@ -327,6 +332,9 @@ impl Codegen {
         self.out.push_str(&format!("class_name {}\n", e.name));
         self.out.push_str("extends RefCounted\n");
 
+        let case_names: Vec<&str> = e.cases.iter().map(|c| c.name.as_str()).collect();
+        let cases_list = case_names.join(", ");
+
         match e.backing_type {
             None | Some(EnumBackingType::Int) => {
                 self.out.push_str("\nenum Type {\n");
@@ -347,6 +355,20 @@ impl Codegen {
                             .push_str(&format!("const {} := Type.{}\n", case.name, case.name));
                     }
                 }
+
+                self.out.push_str(&format!(
+                    "\n\nstatic func cases() -> Array[Type]:\n\treturn [{cases_list}]\n"
+                ));
+
+                if matches!(e.backing_type, Some(EnumBackingType::Int)) {
+                    self.out.push_str(&format!(
+                        "\n\nstatic func from(value: int) -> Type:\n\tassert(Type.values().has(value), \"Invalid {} value: %s\" % [value])\n\treturn value as Type\n",
+                        e.name
+                    ));
+                    self.out.push_str(
+                        "\n\nstatic func try_from(value: int):\n\treturn value as Type if Type.values().has(value) else null\n",
+                    );
+                }
             }
             Some(EnumBackingType::String) => {
                 if !e.cases.is_empty() {
@@ -366,6 +388,28 @@ impl Codegen {
                             .push_str(&format!("const {}: String = {rendered}\n", case.name));
                     }
                 }
+
+                if e.cases.is_empty() {
+                    self.out.push_str("\nconst _CASE_NAMES: Dictionary = {}\n");
+                } else {
+                    self.out.push_str("\nconst _CASE_NAMES: Dictionary = {\n");
+                    for case in &e.cases {
+                        self.out
+                            .push_str(&format!("\t{}: \"{}\",\n", case.name, case.name));
+                    }
+                    self.out.push_str("}\n");
+                }
+
+                self.out.push_str(&format!(
+                    "\n\nstatic func cases() -> Array[String]:\n\treturn [{cases_list}]\n"
+                ));
+                self.out.push_str(&format!(
+                    "\n\nstatic func from(value: String) -> String:\n\tassert(_CASE_NAMES.has(value), \"Invalid {} value: %s\" % [value])\n\treturn value\n",
+                    e.name
+                ));
+                self.out.push_str(
+                    "\n\nstatic func try_from(value: String):\n\treturn value if _CASE_NAMES.has(value) else null\n",
+                );
             }
         }
 
@@ -387,22 +431,43 @@ impl Codegen {
                         .find(|a| a.name == "Init")
                         .and_then(|a| a.args.first())
                         .or(c.value.as_ref());
-                    let ty = resolve_member_type(
-                        c.ty.as_ref(),
-                        c.doc.as_ref().and_then(|d| d.find_var(&c.name)),
-                    )
-                    .or_else(|| init_expr.and_then(|v| self.infer_expr_type(v)));
+                    let doc_ty = c.doc.as_ref().and_then(|d| d.find_var(&c.name)).cloned();
+                    let explicit_non_array = c
+                        .ty
+                        .as_ref()
+                        .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "array"))
+                        .cloned();
+                    let ty = doc_ty
+                        .or(explicit_non_array)
+                        .or_else(|| {
+                            init_expr.and_then(|v| {
+                                if let Some(elem) = self.infer_iterable_element_type(v) {
+                                    Some(TypeExpr::Generic {
+                                        name: "GDArray".to_string(),
+                                        args: vec![elem],
+                                    })
+                                } else {
+                                    self.infer_expr_type(v)
+                                }
+                            })
+                        })
+                        .or_else(|| c.ty.clone());
                     if let Some(t) = ty {
                         self.const_types.insert(c.name.clone(), t);
                     }
                 }
                 ClassMember::Property(p) => {
-                    let ty = resolve_member_type(
-                        p.ty.as_ref(),
-                        p.doc.as_ref().and_then(|d| d.find_var(&p.name)),
-                    );
-                    if let Some(t) = ty {
-                        self.prop_types.insert(p.name.clone(), t);
+                    if is_signal_property(p) {
+                        self.prop_types
+                            .insert(p.name.clone(), TypeExpr::Named("Signal".to_string()));
+                    } else {
+                        let ty = resolve_member_type(
+                            p.ty.as_ref(),
+                            p.doc.as_ref().and_then(|d| d.find_var(&p.name)),
+                        );
+                        if let Some(t) = ty {
+                            self.prop_types.insert(p.name.clone(), t);
+                        }
                     }
                 }
                 ClassMember::Method(m) => {
@@ -504,13 +569,23 @@ impl Codegen {
                     prev_was_method = false;
                 }
                 ClassMember::Property(p) => {
-                    if idx == 0 || !prev_was_prop {
-                        self.out.push('\n');
+                    if is_signal_property(p) {
+                        if idx == 0 || prev_was_method {
+                            self.out.push('\n');
+                        }
+                        self.emit_signal_property(p)?;
+                        prev_was_const = false;
+                        prev_was_prop = false;
+                        prev_was_method = false;
+                    } else {
+                        if idx == 0 || !prev_was_prop {
+                            self.out.push('\n');
+                        }
+                        self.emit_property(p)?;
+                        prev_was_const = false;
+                        prev_was_prop = true;
+                        prev_was_method = false;
                     }
-                    self.emit_property(p)?;
-                    prev_was_const = false;
-                    prev_was_prop = true;
-                    prev_was_method = false;
                 }
                 ClassMember::Method(m) => {
                     if !emitted_promoted && !promoted_props.is_empty() {
@@ -754,8 +829,10 @@ impl Codegen {
     }
 
     fn emit_signal(&mut self, m: &MethodDecl) -> Result<(), TranspileError> {
+        check_gd_reserved(&m.name, m.span)?;
         let mut params = Vec::new();
         for p in &m.params {
+            check_gd_reserved(&p.name, p.span)?;
             let ty = resolve_member_type(
                 p.ty.as_ref(),
                 m.doc.as_ref().and_then(|d| d.find_param(&p.name)),
@@ -772,6 +849,34 @@ impl Codegen {
         } else {
             self.out
                 .push_str(&format!("signal {}({})\n", m.name, params.join(", ")));
+        }
+        Ok(())
+    }
+
+    fn emit_signal_property(&mut self, p: &PropertyDecl) -> Result<(), TranspileError> {
+        check_gd_reserved(&p.name, p.span)?;
+        let sig_attr = p
+            .attributes
+            .iter()
+            .find(|a| a.name == "Signal")
+            .expect("emit_signal_property requires #[Signal]");
+        let sig_params = parse_signal_attr_params(sig_attr)?;
+        let mut params = Vec::new();
+        for sp in &sig_params {
+            check_gd_reserved(&sp.name, p.span)?;
+            let ann = sp
+                .ty
+                .as_ref()
+                .and_then(|t| render_gd_type(t, &self.symbols))
+                .map(|t| format!(": {t}"))
+                .unwrap_or_default();
+            params.push(format!("{}{ann}", sp.name));
+        }
+        if params.is_empty() {
+            self.out.push_str(&format!("signal {}\n", p.name));
+        } else {
+            self.out
+                .push_str(&format!("signal {}({})\n", p.name, params.join(", ")));
         }
         Ok(())
     }
@@ -1440,6 +1545,37 @@ impl Codegen {
             }
             Expr::PropAccess { target, prop, span } => {
                 self.check_prop_access_visibility(target, prop, false, *span)?;
+                if prop == "value" || prop == "name" {
+                    if let Some(target_ty) = self.infer_expr_type(target) {
+                        if let Some(enum_name) = unwrap_named_type(&target_ty) {
+                            if let Some(enum_kind) = self.symbols.get_enum(enum_name) {
+                                if prop == "value" {
+                                    return match enum_kind {
+                                        EnumKind::Int | EnumKind::String => {
+                                            self.render_postfix_target(target)
+                                        }
+                                        EnumKind::Pure => Err(TranspileError::codegen(
+                                            format!(
+                                                "Unit enum `{enum_name}` does not have a `->value` property"
+                                            ),
+                                            Some(*span),
+                                        )),
+                                    };
+                                } else {
+                                    let t = self.render_expr(target, None)?;
+                                    return match enum_kind {
+                                        EnumKind::Pure | EnumKind::Int => {
+                                            Ok(format!("str({enum_name}.Type.find_key({t}))"))
+                                        }
+                                        EnumKind::String => {
+                                            Ok(format!("{enum_name}._CASE_NAMES.get({t}, \"\")"))
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
                 let t = self.render_postfix_target(target)?;
                 Ok(format!("{t}.{prop}"))
             }
@@ -1450,6 +1586,43 @@ impl Codegen {
                 span,
             } => {
                 self.check_prop_access_visibility(target, method, false, *span)?;
+                // Direct call to a `#[Signal] public function ...` -> `.emit(...)`
+                if let Some(sig) = self.lookup_signal_for_target(target, method) {
+                    if sig.is_method_decl {
+                        let t = self.render_postfix_target(target)?;
+                        if has_placeholder(args) {
+                            return self.render_pfa(&format!("{t}.{method}.emit"), args);
+                        }
+                        let mut effective_args: Vec<Expr> = args.to_vec();
+                        if effective_args.len() < sig.params.len()
+                            && sig.params[effective_args.len()..]
+                                .iter()
+                                .all(|p| p.default.is_some())
+                        {
+                            for p in &sig.params[effective_args.len()..] {
+                                if let Some(def) = &p.default {
+                                    effective_args.push(def.clone());
+                                }
+                            }
+                        }
+                        self.validate_signal_emit_args(method, &sig.params, &effective_args, *span)?;
+                        let rendered_args = self.render_args(&effective_args)?;
+                        return Ok(format!("{t}.{method}.emit({rendered_args})"));
+                    }
+                }
+                // Compile-time argument validation for `$owner->signal->emit(...)`
+                if method == "emit" && !has_placeholder(args) {
+                    if let Expr::PropAccess {
+                        target: owner,
+                        prop: sig_name,
+                        ..
+                    } = target.as_ref()
+                    {
+                        if let Some(sig) = self.lookup_signal_for_target(owner, sig_name) {
+                            self.validate_signal_emit_args(sig_name, &sig.params, args, *span)?;
+                        }
+                    }
+                }
                 if !has_placeholder(args) {
                     if let Some(desugared) =
                         self.desugar_builtin_op_call(target, method, args, *span)
@@ -1463,17 +1636,20 @@ impl Codegen {
                 class,
                 member,
                 span,
-            } => match class.as_ref() {
-                Expr::SelfRef(_) => Ok(member.clone()),
-                Expr::ParentRef(_) => Ok(format!("super.{member}")),
-                other => {
-                    if let Expr::Ident(cls_name, _) = other {
-                        self.check_class_member_visibility(cls_name, member, false, *span)?;
+            } => {
+                let effective_member = self.resolve_enum_static_member(class, member, *span)?;
+                match class.as_ref() {
+                    Expr::SelfRef(_) => Ok(effective_member.to_string()),
+                    Expr::ParentRef(_) => Ok(format!("super.{effective_member}")),
+                    other => {
+                        if let Expr::Ident(cls_name, _) = other {
+                            self.check_class_member_visibility(cls_name, member, false, *span)?;
+                        }
+                        let c = self.render_expr(other, None)?;
+                        Ok(format!("{c}.{effective_member}"))
                     }
-                    let c = self.render_expr(other, None)?;
-                    Ok(format!("{c}.{member}"))
                 }
-            },
+            }
             Expr::StaticCall {
                 class,
                 method,
@@ -1483,26 +1659,42 @@ impl Codegen {
                 if let Expr::Ident(cls_name, _) = class.as_ref() {
                     self.check_class_member_visibility(cls_name, method, false, *span)?;
                 }
+                let effective_method = self.resolve_enum_static_member(class, method, *span)?;
                 if has_placeholder(args) {
                     let target_prefix = match class.as_ref() {
-                        Expr::SelfRef(_) => method.clone(),
-                        Expr::ParentRef(_) => format!("super.{method}"),
-                        other => format!("{}.{method}", self.render_expr(other, None)?),
+                        Expr::SelfRef(_) => effective_method.to_string(),
+                        Expr::ParentRef(_) => format!("super.{effective_method}"),
+                        other => format!("{}.{effective_method}", self.render_expr(other, None)?),
                     };
                     return self.render_pfa(&target_prefix, args);
                 }
                 let rendered_args = self.render_args(args)?;
                 match class.as_ref() {
-                    Expr::SelfRef(_) => Ok(format!("{method}({rendered_args})")),
-                    Expr::ParentRef(_) => Ok(format!("super.{method}({rendered_args})")),
+                    Expr::SelfRef(_) => Ok(format!("{effective_method}({rendered_args})")),
+                    Expr::ParentRef(_) => Ok(format!("super.{effective_method}({rendered_args})")),
                     other => {
                         let c = self.render_expr(other, None)?;
-                        Ok(format!("{c}.{method}({rendered_args})"))
+                        Ok(format!("{c}.{effective_method}({rendered_args})"))
                     }
                 }
             }
             Expr::Call { callee, args, .. } => self.render_call(callee, args, expected_type),
-            Expr::FirstClassCallable { target, .. } => self.render_expr(target, None),
+            Expr::FirstClassCallable { target, .. } => {
+                if let Expr::PropAccess {
+                    target: owner,
+                    prop: method,
+                    ..
+                } = target.as_ref()
+                {
+                    if let Some(sig) = self.lookup_signal_for_target(owner, method) {
+                        if sig.is_method_decl {
+                            let t = self.render_postfix_target(owner)?;
+                            return Ok(format!("{t}.{method}.emit"));
+                        }
+                    }
+                }
+                self.render_expr(target, None)
+            }
             Expr::ArrowFn {
                 params,
                 return_type,
@@ -1856,9 +2048,8 @@ impl Codegen {
         args: &[Expr],
         span: Span,
     ) -> Option<Expr> {
-        let Some(TypeExpr::Named(ref target_cls)) = self.infer_expr_type(target) else {
-            return None;
-        };
+        let target_ty = self.infer_expr_type(target)?;
+        let target_cls = unwrap_named_type(&target_ty)?;
         if !self.symbols.is_builtin_value_type(target_cls) {
             return None;
         }
@@ -1932,18 +2123,20 @@ impl Codegen {
         if has_placeholder(args) {
             // Support PFA on builtin operator methods (e.g. `$cur->add(?)` -> `(func(__p0): return cur + __p0)`)
             if args.len() == 1 && matches!(args[0], Expr::Placeholder(_)) {
-                if let Some(TypeExpr::Named(ref target_cls)) = self.infer_expr_type(target) {
-                    if self.symbols.is_builtin_value_type(target_cls) {
-                        if let Some((op_sym, prec)) = match method {
-                            "add" => Some(("+", bin_prec(BinaryOp::Add))),
-                            "sub" => Some(("-", bin_prec(BinaryOp::Sub))),
-                            "mul" => Some(("*", bin_prec(BinaryOp::Mul))),
-                            "div" => Some(("/", bin_prec(BinaryOp::Div))),
-                            "mod" => Some(("%", bin_prec(BinaryOp::Mod))),
-                            _ => None,
-                        } {
-                            let lhs = self.render_bin_operand(target, prec, false)?;
-                            return Ok(format!("(func(__p0): return {lhs} {op_sym} __p0)"));
+                if let Some(target_ty) = self.infer_expr_type(target) {
+                    if let Some(target_cls) = unwrap_named_type(&target_ty) {
+                        if self.symbols.is_builtin_value_type(target_cls) {
+                            if let Some((op_sym, prec)) = match method {
+                                "add" => Some(("+", bin_prec(BinaryOp::Add))),
+                                "sub" => Some(("-", bin_prec(BinaryOp::Sub))),
+                                "mul" => Some(("*", bin_prec(BinaryOp::Mul))),
+                                "div" => Some(("/", bin_prec(BinaryOp::Div))),
+                                "mod" => Some(("%", bin_prec(BinaryOp::Mod))),
+                                _ => None,
+                            } {
+                                let lhs = self.render_bin_operand(target, prec, false)?;
+                                return Ok(format!("(func(__p0): return {lhs} {op_sym} __p0)"));
+                            }
                         }
                     }
                 }
@@ -2203,6 +2396,7 @@ impl Codegen {
             Expr::Str(_, _) | Expr::InterpStr { .. } => Some(TypeExpr::Named("string".to_string())),
             Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
             Expr::Null(_) => None,
+            Expr::This(_) => self.current_class.clone().map(TypeExpr::Named),
             Expr::Var(name, _) => self.lookup_var_type(name).cloned(),
             Expr::Ident(name, _) if matches!(name.as_str(), "PI" | "TAU" | "INF" | "NAN") => {
                 Some(TypeExpr::Named("float".to_string()))
@@ -2231,9 +2425,11 @@ impl Codegen {
                 | BinaryOp::Shl
                 | BinaryOp::Shr => Some(TypeExpr::Named("int".to_string())),
                 BinaryOp::Mod => {
-                    if let Some(TypeExpr::Named(ref a)) = self.infer_expr_type(left) {
-                        if matches!(a.as_str(), "Vector2i" | "Vector3i" | "Vector4i") {
-                            return Some(TypeExpr::Named(a.clone()));
+                    if let Some(lt) = self.infer_expr_type(left) {
+                        if let Some(a) = unwrap_named_type(&lt) {
+                            if matches!(a, "Vector2i" | "Vector3i" | "Vector4i") {
+                                return Some(TypeExpr::Named(a.to_string()));
+                            }
                         }
                     }
                     Some(TypeExpr::Named("int".to_string()))
@@ -2241,29 +2437,20 @@ impl Codegen {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow => {
                     let lt = self.infer_expr_type(left)?;
                     let rt = self.infer_expr_type(right)?;
-                    match (lt, rt) {
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
-                            if a == "int" && b == "int" =>
-                        {
-                            Some(TypeExpr::Named("int".to_string()))
-                        }
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
-                            if (a == "float" || b == "float")
-                                && (a == "int" || a == "float")
-                                && (b == "int" || b == "float") =>
-                        {
-                            Some(TypeExpr::Named("float".to_string()))
-                        }
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b))
-                            if *op == BinaryOp::Add && a == "string" && b == "string" =>
-                        {
-                            Some(TypeExpr::Named("string".to_string()))
-                        }
-                        (TypeExpr::Named(ref a), TypeExpr::Named(ref b)) => {
-                            infer_builtin_binary_type(*op, a, b, &self.symbols)
-                                .map(|n| TypeExpr::Named(n.to_string()))
-                        }
-                        _ => None,
+                    let a = unwrap_named_type(&lt)?;
+                    let b = unwrap_named_type(&rt)?;
+                    if a == "int" && b == "int" {
+                        Some(TypeExpr::Named("int".to_string()))
+                    } else if (a == "float" || b == "float")
+                        && (a == "int" || a == "float")
+                        && (b == "int" || b == "float")
+                    {
+                        Some(TypeExpr::Named("float".to_string()))
+                    } else if *op == BinaryOp::Add && a == "string" && b == "string" {
+                        Some(TypeExpr::Named("string".to_string()))
+                    } else {
+                        infer_builtin_binary_type(*op, a, b, &self.symbols)
+                            .map(|n| TypeExpr::Named(n.to_string()))
                     }
                 }
             },
@@ -2282,6 +2469,17 @@ impl Codegen {
                         if (a == "float" && b == "int") || (a == "int" && b == "float")
                 ) {
                     Some(TypeExpr::Named("float".to_string()))
+                } else {
+                    None
+                }
+            }
+            Expr::Coalesce { left, right, .. } => {
+                let lt = self.infer_expr_type(left)?;
+                let rt = self.infer_expr_type(right)?;
+                if unwrap_named_type(&lt).is_some()
+                    && unwrap_named_type(&lt) == unwrap_named_type(&rt)
+                {
+                    Some(rt)
                 } else {
                     None
                 }
@@ -2330,7 +2528,12 @@ impl Codegen {
                     if let Some(ret) = self.method_return_types.get(method) {
                         return Some(ret.clone());
                     }
-                } else if let Some(TypeExpr::Named(ref target_cls)) = target_ty {
+                    if let Some(cur) = self.current_class.as_deref() {
+                        if let Some(ret) = self.symbols.lookup_method_return(cur, method) {
+                            return Some(ret);
+                        }
+                    }
+                } else if let Some(target_cls) = target_ty.as_ref().and_then(unwrap_named_type) {
                     if let Some(ret) = self.symbols.lookup_method_return(target_cls, method) {
                         return Some(ret);
                     }
@@ -2389,32 +2592,88 @@ impl Codegen {
                 if has_placeholder(args) {
                     return Some(TypeExpr::Named("Callable".to_string()));
                 }
+                if let Some(ty) = self.infer_enum_static_method_return(class, method) {
+                    return Some(ty);
+                }
                 match class.as_ref() {
                     Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
                     Expr::Ident(cls, _) => self.symbols.lookup_method_return(cls, method),
                     _ => None,
                 }
             }
+            Expr::Index { target, .. } => {
+                if matches!(target.as_ref(), Expr::ArrayLit { .. }) {
+                    self.infer_iterable_element_type(target)
+                } else {
+                    self.infer_expr_type(target)
+                        .as_ref()
+                        .and_then(indexed_element_type)
+                }
+            }
             Expr::PropAccess { target, prop, .. } => {
                 if matches!(target.as_ref(), Expr::This(_)) {
-                    self.prop_types.get(prop).cloned()
-                } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
-                    self.symbols.lookup_prop_type(&target_cls, prop)
+                    self.prop_types.get(prop).cloned().or_else(|| {
+                        self.current_class
+                            .as_deref()
+                            .and_then(|cls| self.symbols.lookup_prop_type(cls, prop))
+                    })
+                } else if let Some(target_ty) = self.infer_expr_type(target) {
+                    if let Some(target_cls) = unwrap_named_type(&target_ty) {
+                        if let Some(enum_kind) = self.symbols.get_enum(target_cls) {
+                            return match prop.as_str() {
+                                "value" => match enum_kind {
+                                    EnumKind::Int => Some(TypeExpr::Named("int".to_string())),
+                                    EnumKind::String => Some(TypeExpr::Named("string".to_string())),
+                                    EnumKind::Pure => None,
+                                },
+                                "name" => Some(TypeExpr::Named("string".to_string())),
+                                _ => None,
+                            };
+                        }
+                        self.symbols.lookup_prop_type(target_cls, prop)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             }
             Expr::StaticAccess { class, member, .. } => match class.as_ref() {
-                Expr::SelfRef(_) => self
-                    .const_types
-                    .get(member)
-                    .or_else(|| self.prop_types.get(member))
-                    .cloned(),
+                Expr::SelfRef(_) => {
+                    if let Some(cur) = self.current_class.as_deref() {
+                        if self.symbols.get_enum(cur).is_some() {
+                            return Some(TypeExpr::Named(cur.to_string()));
+                        }
+                    }
+                    self.const_types
+                        .get(member)
+                        .or_else(|| self.prop_types.get(member))
+                        .cloned()
+                        .or_else(|| {
+                            self.current_class.as_deref().and_then(|cls| {
+                                self.symbols
+                                    .lookup_const_type(cls, member)
+                                    .or_else(|| self.symbols.lookup_prop_type(cls, member))
+                            })
+                        })
+                }
                 Expr::Ident(cls, _) => {
                     if self.symbols.get_enum(cls).is_some() {
                         Some(TypeExpr::Named(cls.clone()))
+                    } else if let Some(t) = self
+                        .symbols
+                        .lookup_const_type(cls, member)
+                        .or_else(|| self.symbols.lookup_prop_type(cls, member))
+                    {
+                        Some(t)
+                    } else if self.symbols.is_builtin_value_type(cls) {
+                        if member.starts_with("AXIS_") || member.starts_with("PLANE_") {
+                            Some(TypeExpr::Named("int".to_string()))
+                        } else {
+                            Some(TypeExpr::Named(cls.clone()))
+                        }
                     } else {
-                        self.symbols.lookup_prop_type(cls, member)
+                        None
                     }
                 }
                 _ => None,
@@ -2430,26 +2689,40 @@ impl Codegen {
                         None
                     }
                 }
-                Expr::StaticCall { class, method, .. } => match class.as_ref() {
-                    Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
-                    Expr::Ident(cls, _) => {
-                        self.symbols.class_methods.get(&(cls.clone(), method.clone())).cloned()
+                Expr::StaticCall { class, method, .. } => {
+                    if let Some(ty) = self.infer_enum_static_method_return(class, method) {
+                        return Some(ty);
                     }
-                    _ => None,
-                },
+                    match class.as_ref() {
+                        Expr::SelfRef(_) => self.method_return_types.get(method).cloned(),
+                        Expr::Ident(cls, _) => self
+                            .symbols
+                            .class_methods
+                            .get(&(cls.clone(), method.clone()))
+                            .cloned(),
+                        _ => None,
+                    }
+                }
                 Expr::FirstClassCallable { target, .. } => match target.as_ref() {
                     Expr::PropAccess { target: obj, prop, .. }
                         if matches!(obj.as_ref(), Expr::This(_)) =>
                     {
                         self.method_return_types.get(prop).cloned()
                     }
-                    Expr::StaticAccess { class, member, .. } => match class.as_ref() {
-                        Expr::SelfRef(_) => self.method_return_types.get(member).cloned(),
-                        Expr::Ident(cls, _) => {
-                            self.symbols.class_methods.get(&(cls.clone(), member.clone())).cloned()
+                    Expr::StaticAccess { class, member, .. } => {
+                        if let Some(ty) = self.infer_enum_static_method_return(class, member) {
+                            return Some(ty);
                         }
-                        _ => None,
-                    },
+                        match class.as_ref() {
+                            Expr::SelfRef(_) => self.method_return_types.get(member).cloned(),
+                            Expr::Ident(cls, _) => self
+                                .symbols
+                                .class_methods
+                                .get(&(cls.clone(), member.clone()))
+                                .cloned(),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 },
                 Expr::ArrowFn { return_type, .. } => return_type.clone(),
@@ -2480,6 +2753,56 @@ impl Codegen {
         }
     }
 
+    fn resolve_enum_target<'a>(&'a self, class: &'a Expr) -> Option<(&'a str, EnumKind)> {
+        match class {
+            Expr::Ident(cls, _) => self.symbols.get_enum(cls).map(|k| (cls.as_str(), k)),
+            Expr::SelfRef(_) => self
+                .current_class
+                .as_deref()
+                .and_then(|cls| self.symbols.get_enum(cls).map(|k| (cls, k))),
+            _ => None,
+        }
+    }
+
+    fn resolve_enum_static_member<'a>(
+        &self,
+        class: &Expr,
+        member: &'a str,
+        span: Span,
+    ) -> Result<&'a str, TranspileError> {
+        if let Some((enum_name, enum_kind)) = self.resolve_enum_target(class) {
+            if matches!(member, "from" | "tryFrom") {
+                if enum_kind == EnumKind::Pure {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Unit enum `{enum_name}` does not support `::{member}()` (only backed enums do)"
+                        ),
+                        Some(span),
+                    ));
+                }
+                if member == "tryFrom" {
+                    return Ok("try_from");
+                }
+            }
+        }
+        Ok(member)
+    }
+
+    fn infer_enum_static_method_return(&self, class: &Expr, method: &str) -> Option<TypeExpr> {
+        let (enum_name, enum_kind) = self.resolve_enum_target(class)?;
+        match method {
+            "from" if enum_kind != EnumKind::Pure => Some(TypeExpr::Named(enum_name.to_string())),
+            "tryFrom" if enum_kind != EnumKind::Pure => Some(TypeExpr::Nullable(Box::new(
+                TypeExpr::Named(enum_name.to_string()),
+            ))),
+            "cases" => Some(TypeExpr::Generic {
+                name: "GDArray".to_string(),
+                args: vec![TypeExpr::Named(enum_name.to_string())],
+            }),
+            _ => None,
+        }
+    }
+
     fn infer_iterable_element_type(&self, iter: &Expr) -> Option<TypeExpr> {
         if let Expr::ArrayLit { items, .. } = iter {
             if !items.is_empty() && items.iter().all(|i| i.key.is_none()) {
@@ -2492,8 +2815,84 @@ impl Codegen {
                     return Some(first);
                 }
             }
+            return None;
         }
-        None
+        self.infer_expr_type(iter)
+            .as_ref()
+            .and_then(indexed_element_type)
+    }
+
+    // =========================================================================
+    // Signal Lookup & Compile-Time `emit(...)` Validation
+    // =========================================================================
+
+    fn lookup_signal_for_target(&self, target: &Expr, signal_name: &str) -> Option<SignalSig> {
+        let target_cls = if matches!(target, Expr::This(_)) {
+            self.current_class.as_deref()?
+        } else {
+            let ty = self.infer_expr_type(target)?;
+            // Hold owned String? No, we need &str; resolve inline below.
+            return unwrap_named_type(&ty)
+                .and_then(|cls| self.symbols.lookup_signal(cls, signal_name));
+        };
+        self.symbols.lookup_signal(target_cls, signal_name)
+    }
+
+    fn validate_signal_emit_args(
+        &self,
+        signal_name: &str,
+        expected_params: &[SignalParamInfo],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<(), TranspileError> {
+        if args.len() != expected_params.len() {
+            return Err(TranspileError::codegen(
+                format!(
+                    "Signal `{signal_name}` expects {} argument(s), got {}",
+                    expected_params.len(),
+                    args.len()
+                ),
+                Some(span),
+            ));
+        }
+
+        for (idx, (arg_expr, param)) in args.iter().zip(expected_params.iter()).enumerate() {
+            let Some(expected_ty) = &param.ty else {
+                continue;
+            };
+            if matches!(expected_ty, TypeExpr::Named(n) if n == "mixed") {
+                continue;
+            }
+            if matches!(arg_expr, Expr::Null(_)) {
+                if !allows_null_for_signal_arg(expected_ty, &self.symbols) {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Signal `{signal_name}` argument #{} (`${}`) expects `{}`, got `null`",
+                            idx + 1,
+                            param.name,
+                            format_type_expr(expected_ty)
+                        ),
+                        Some(span),
+                    ));
+                }
+                continue;
+            }
+            if let Some(actual_ty) = self.infer_expr_type(arg_expr) {
+                if !is_signal_arg_compatible(&actual_ty, expected_ty, &self.symbols) {
+                    return Err(TranspileError::codegen(
+                        format!(
+                            "Signal `{signal_name}` argument #{} (`${}`) expects `{}`, got `{}`",
+                            idx + 1,
+                            param.name,
+                            format_type_expr(expected_ty),
+                            format_type_expr(&actual_ty)
+                        ),
+                        Some(span),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     // =========================================================================
@@ -2510,10 +2909,13 @@ impl Codegen {
         if matches!(target, Expr::This(_)) {
             return Ok(());
         }
-        let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) else {
+        let Some(target_ty) = self.infer_expr_type(target) else {
             return Ok(());
         };
-        self.check_class_member_visibility(&target_cls, member, is_write, span)
+        let Some(target_cls) = unwrap_named_type(&target_ty) else {
+            return Ok(());
+        };
+        self.check_class_member_visibility(target_cls, member, is_write, span)
     }
 
     fn check_class_member_visibility(
@@ -2619,6 +3021,141 @@ impl Default for Codegen {
 
 fn is_signal_method(m: &MethodDecl) -> bool {
     m.attributes.iter().any(|a| a.name == "Signal")
+}
+
+fn is_signal_property(p: &PropertyDecl) -> bool {
+    p.attributes.iter().any(|a| a.name == "Signal")
+}
+
+fn format_type_expr(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(n) => n.clone(),
+        TypeExpr::Nullable(inner) => format!("?{}", format_type_expr(inner)),
+        TypeExpr::Generic { name, args } => {
+            let inner: Vec<String> = args.iter().map(format_type_expr).collect();
+            format!("{name}<{}>", inner.join(", "))
+        }
+        TypeExpr::Union(items) => {
+            let parts: Vec<String> = items.iter().map(format_type_expr).collect();
+            parts.join("|")
+        }
+    }
+}
+
+fn allows_null_for_signal_arg(expected: &TypeExpr, symbols: &SymbolTable) -> bool {
+    match expected {
+        TypeExpr::Nullable(_) => true,
+        TypeExpr::Union(items) => {
+            items.iter().any(|t| matches!(t, TypeExpr::Named(n) if n == "null"))
+        }
+        TypeExpr::Named(n) if n == "mixed" || n == "null" => true,
+        TypeExpr::Named(n) if symbols.get_enum(n).is_some() => false,
+        other => !is_gd_non_nullable(other, symbols),
+    }
+}
+
+fn is_known_primitive_or_value(name: &str, symbols: &SymbolTable) -> bool {
+    matches!(
+        name,
+        "int"
+            | "float"
+            | "bool"
+            | "string"
+            | "GDString"
+            | "StringName"
+            | "GDArray"
+            | "GDDictionary"
+            | "array"
+            | "callable"
+            | "Callable"
+    ) || symbols.is_builtin_value_type(name)
+        || symbols.get_enum(name).is_some()
+}
+
+fn is_signal_arg_compatible(
+    actual: &TypeExpr,
+    expected: &TypeExpr,
+    symbols: &SymbolTable,
+) -> bool {
+    // Handle union expected types (e.g. `int|float`, `GDArray|array`)
+    if let TypeExpr::Union(items) = expected {
+        return items
+            .iter()
+            .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "null"))
+            .any(|item| is_signal_arg_compatible(actual, item, symbols));
+    }
+    let Some(a) = unwrap_named_type(actual) else {
+        return true;
+    };
+    let Some(e) = unwrap_named_type(expected) else {
+        return true;
+    };
+    if a == "mixed" || e == "mixed" {
+        return true;
+    }
+    if a == e {
+        return true;
+    }
+    // Numeric widening (`int` -> `float`)
+    if a == "int" && e == "float" {
+        return true;
+    }
+    // Godot string equivalents
+    if matches!(a, "string" | "GDString" | "StringName")
+        && matches!(e, "string" | "GDString" | "StringName")
+    {
+        return true;
+    }
+    // Callable equivalents
+    if matches!(a, "callable" | "Callable") && matches!(e, "callable" | "Callable") {
+        return true;
+    }
+    // Bare PHP array literals (`array`) can represent GDArray / GDDictionary / Packed*Array
+    if a == "array"
+        && (matches!(e, "GDArray" | "GDDictionary" | "array") || e.starts_with("Packed"))
+    {
+        return true;
+    }
+    if e == "array" && matches!(a, "GDArray" | "GDDictionary") {
+        return true;
+    }
+    if e == "GDArray" && a.starts_with("Packed") {
+        return true;
+    }
+    // Object / interface / class inheritance checks
+    let a_val = is_known_primitive_or_value(a, symbols);
+    let e_val = is_known_primitive_or_value(e, symbols);
+    if !a_val && !e_val {
+        if matches!(e, "GDObject" | "Object") || symbols.is_interface(e) {
+            return true;
+        }
+        if symbols.is_subclass_of(a, e) {
+            return true;
+        }
+        // Only reject distinct object classes when `a`'s full inheritance chain is known
+        // (avoids false positives on Godot engine subclasses when `godot_api_types.json` is absent)
+        if !symbols.class_parents.contains_key(a) {
+            return true;
+        }
+        let mut cur = a;
+        let mut seen = HashSet::new();
+        while let Some(parent) = symbols.class_parents.get(cur) {
+            if !seen.insert(cur) {
+                break;
+            }
+            if parent == e {
+                return true;
+            }
+            cur = parent.as_str();
+        }
+        // If the chain ended at an unknown external engine class (e.g. `Control` when no index is loaded),
+        // we cannot prove `cur` does not inherit `e`.
+        if !matches!(cur, "Object" | "GDObject" | "RefCounted") {
+            return true;
+        }
+        return false;
+    }
+    false
 }
 
 fn map_class_name(name: &str) -> &str {
@@ -2884,6 +3421,61 @@ fn is_gd_reserved_keyword(name: &str) -> bool {
     )
 }
 
+fn unwrap_named_type(ty: &TypeExpr) -> Option<&str> {
+    match ty {
+        TypeExpr::Named(n) => Some(n.as_str()),
+        TypeExpr::Generic { name, .. } => Some(name.as_str()),
+        TypeExpr::Nullable(inner) => unwrap_named_type(inner),
+        TypeExpr::Union(items) => {
+            let non_null: Vec<&TypeExpr> = items
+                .iter()
+                .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "null"))
+                .collect();
+            if non_null.len() == 1 {
+                unwrap_named_type(non_null[0])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn indexed_element_type(ty: &TypeExpr) -> Option<TypeExpr> {
+    match ty {
+        TypeExpr::Nullable(inner) => indexed_element_type(inner),
+        TypeExpr::Union(items) => {
+            let non_null: Vec<&TypeExpr> = items
+                .iter()
+                .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "null"))
+                .collect();
+            if non_null.len() == 1 {
+                indexed_element_type(non_null[0])
+            } else {
+                None
+            }
+        }
+        TypeExpr::Generic { name, args } => match name.as_str() {
+            "GDArray" if args.len() == 1 => Some(args[0].clone()),
+            "GDDictionary" if args.len() == 2 => Some(args[1].clone()),
+            _ => None,
+        },
+        TypeExpr::Named(n) => match n.as_str() {
+            "PackedVector2Array" => Some(TypeExpr::Named("Vector2".to_string())),
+            "PackedVector3Array" => Some(TypeExpr::Named("Vector3".to_string())),
+            "PackedVector4Array" => Some(TypeExpr::Named("Vector4".to_string())),
+            "PackedColorArray" => Some(TypeExpr::Named("Color".to_string())),
+            "PackedStringArray" => Some(TypeExpr::Named("string".to_string())),
+            "PackedByteArray" | "PackedInt32Array" | "PackedInt64Array" => {
+                Some(TypeExpr::Named("int".to_string()))
+            }
+            "PackedFloat32Array" | "PackedFloat64Array" => {
+                Some(TypeExpr::Named("float".to_string()))
+            }
+            _ => None,
+        },
+    }
+}
+
 fn infer_builtin_binary_type<'a>(
     op: BinaryOp,
     a: &'a str,
@@ -2953,6 +3545,7 @@ fn is_gd_non_nullable(ty: &TypeExpr, symbols: &SymbolTable) -> bool {
         TypeExpr::Named(n)
             if matches!(n.as_str(), "int" | "float" | "bool" | "string" | "mixed")
                 || symbols.is_builtin_value_type(n)
+                || symbols.get_enum(n).is_some()
     )
 }
 

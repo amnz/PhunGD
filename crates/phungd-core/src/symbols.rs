@@ -1,9 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{ClassMember, EnumBackingType, File, FileItem, TraitDecl, TypeExpr, Visibility};
+use crate::ast::{
+    Attribute, ClassMember, EnumBackingType, Expr, File, FileItem, TraitDecl, TypeExpr, Visibility,
+};
 use crate::error::TranspileError;
 use crate::godot_api::{GodotTypeIndex, is_default_builtin_value_type, parse_indexed_type};
 use crate::parse;
+use crate::phpdoc::parse_type_expr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnumKind {
@@ -24,6 +27,19 @@ pub struct InterfaceMethodSig {
 pub struct InterfaceInfo {
     pub extends: Vec<String>,
     pub methods: Vec<InterfaceMethodSig>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalParamInfo {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalSig {
+    pub params: Vec<SignalParamInfo>,
+    pub is_method_decl: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +63,8 @@ pub struct SymbolTable {
     pub class_traits: HashMap<String, Vec<String>>,
     pub class_methods: HashMap<(String, String), TypeExpr>,
     pub class_props: HashMap<(String, String), TypeExpr>,
+    pub class_consts: HashMap<(String, String), TypeExpr>,
+    pub class_signals: HashMap<(String, String), SignalSig>,
     pub class_members: HashMap<(String, String), MemberAccessInfo>,
     pub utility_functions: HashMap<String, TypeExpr>,
     pub builtin_classes: HashSet<String>,
@@ -217,6 +235,66 @@ impl SymbolTable {
         None
     }
 
+    pub fn lookup_const_type(&self, class: &str, name: &str) -> Option<TypeExpr> {
+        let mut visited = HashSet::new();
+        self.lookup_const_type_rec(class, name, &mut visited)
+    }
+
+    pub fn lookup_signal(&self, class: &str, name: &str) -> Option<SignalSig> {
+        let mut visited = HashSet::new();
+        self.lookup_signal_rec(class, name, &mut visited)
+    }
+
+    fn lookup_signal_rec(
+        &self,
+        owner: &str,
+        name: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<SignalSig> {
+        if !visited.insert(owner.to_string()) {
+            return None;
+        }
+        if let Some(sig) = self.class_signals.get(&(owner.to_string(), name.to_string())) {
+            return Some(sig.clone());
+        }
+        if let Some(used_traits) = self.class_traits.get(owner) {
+            for t in used_traits {
+                if let Some(sig) = self.lookup_signal_rec(t, name, visited) {
+                    return Some(sig);
+                }
+            }
+        }
+        if let Some(parent) = self.class_parents.get(owner) {
+            return self.lookup_signal_rec(parent, name, visited);
+        }
+        None
+    }
+
+    fn lookup_const_type_rec(
+        &self,
+        owner: &str,
+        name: &str,
+        visited: &mut HashSet<String>,
+    ) -> Option<TypeExpr> {
+        if !visited.insert(owner.to_string()) {
+            return None;
+        }
+        if let Some(ty) = self.class_consts.get(&(owner.to_string(), name.to_string())) {
+            return Some(ty.clone());
+        }
+        if let Some(used_traits) = self.class_traits.get(owner) {
+            for t in used_traits {
+                if let Some(ty) = self.lookup_const_type_rec(t, name, visited) {
+                    return Some(ty);
+                }
+            }
+        }
+        if let Some(parent) = self.class_parents.get(owner) {
+            return self.lookup_const_type_rec(parent, name, visited);
+        }
+        None
+    }
+
     /// Collect all required methods for an interface, recursively including extended interfaces.
     pub fn all_interface_methods(&self, name: &str) -> Vec<InterfaceMethodSig> {
         let mut visited = HashSet::new();
@@ -327,6 +405,25 @@ impl SymbolTable {
                         .extend(tu.traits.iter().cloned());
                 }
                 ClassMember::Const(cn) => {
+                    let init_expr = cn
+                        .attributes
+                        .iter()
+                        .find(|a| a.name == "Init")
+                        .and_then(|a| a.args.first())
+                        .or(cn.value.as_ref());
+                    let doc_ty = cn.doc.as_ref().and_then(|d| d.find_var(&cn.name)).cloned();
+                    let explicit_non_array = cn
+                        .ty
+                        .as_ref()
+                        .filter(|t| !matches!(t, TypeExpr::Named(n) if n == "array"))
+                        .cloned();
+                    let ty = doc_ty
+                        .or(explicit_non_array)
+                        .or_else(|| init_expr.and_then(infer_simple_const_expr_type));
+                    if let Some(t) = ty {
+                        self.class_consts
+                            .insert((owner_name.to_string(), cn.name.clone()), t);
+                    }
                     self.class_members.insert(
                         (owner_name.to_string(), cn.name.clone()),
                         MemberAccessInfo {
@@ -338,14 +435,30 @@ impl SymbolTable {
                     );
                 }
                 ClassMember::Property(p) => {
-                    let ty = p
-                        .doc
-                        .as_ref()
-                        .and_then(|d| d.find_var(&p.name).cloned())
-                        .or_else(|| p.ty.clone());
-                    if let Some(t) = ty {
-                        self.class_props
-                            .insert((owner_name.to_string(), p.name.clone()), t);
+                    if let Some(sig_attr) = p.attributes.iter().find(|a| a.name == "Signal") {
+                        self.class_props.insert(
+                            (owner_name.to_string(), p.name.clone()),
+                            TypeExpr::Named("Signal".to_string()),
+                        );
+                        if let Ok(params) = parse_signal_attr_params(sig_attr) {
+                            self.class_signals.insert(
+                                (owner_name.to_string(), p.name.clone()),
+                                SignalSig {
+                                    params,
+                                    is_method_decl: false,
+                                },
+                            );
+                        }
+                    } else {
+                        let ty = p
+                            .doc
+                            .as_ref()
+                            .and_then(|d| d.find_var(&p.name).cloned())
+                            .or_else(|| p.ty.clone());
+                        if let Some(t) = ty {
+                            self.class_props
+                                .insert((owner_name.to_string(), p.name.clone()), t);
+                        }
                     }
                     self.class_members.insert(
                         (owner_name.to_string(), p.name.clone()),
@@ -358,6 +471,31 @@ impl SymbolTable {
                     );
                 }
                 ClassMember::Method(m) => {
+                    if m.attributes.iter().any(|a| a.name == "Signal") {
+                        let params = m
+                            .params
+                            .iter()
+                            .map(|p| {
+                                let ty = m
+                                    .doc
+                                    .as_ref()
+                                    .and_then(|d| d.find_param(&p.name).cloned())
+                                    .or_else(|| p.ty.clone());
+                                SignalParamInfo {
+                                    name: p.name.clone(),
+                                    ty,
+                                    default: p.default.clone(),
+                                }
+                            })
+                            .collect();
+                        self.class_signals.insert(
+                            (owner_name.to_string(), m.name.clone()),
+                            SignalSig {
+                                params,
+                                is_method_decl: true,
+                            },
+                        );
+                    }
                     let ret = m
                         .doc
                         .as_ref()
@@ -404,5 +542,154 @@ impl SymbolTable {
         let file = parse(source)?;
         self.register_file(&file);
         Ok(())
+    }
+}
+
+/// Parse parameter specifications from a `#[Signal(...)]` attribute on a property.
+///
+/// Supported forms:
+/// - `#[Signal]` (no parameters)
+/// - `#[Signal('sfx_name: string', 'pitch_jitter: float')]` or `#[Signal('payload')]`
+/// - `#[Signal(['sfx_name' => 'string', 'pitch_jitter' => 'float'])]`
+pub fn parse_signal_attr_params(attr: &Attribute) -> Result<Vec<SignalParamInfo>, TranspileError> {
+    if attr.args.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut params = Vec::new();
+    if attr.args.len() == 1 {
+        if let Expr::ArrayLit { items, .. } = &attr.args[0] {
+            for item in items {
+                match (&item.key, &item.value) {
+                    (Some(Expr::Str(name_raw, sp)), Expr::Str(ty_raw, ty_sp)) => {
+                        let name = normalize_signal_param_name(name_raw, *sp)?;
+                        let ty = parse_signal_param_type(ty_raw, *ty_sp)?;
+                        params.push(SignalParamInfo {
+                            name,
+                            ty,
+                            default: None,
+                        });
+                    }
+                    (None, Expr::Str(spec, sp)) => {
+                        params.push(parse_signal_param_spec(spec, *sp)?);
+                    }
+                    _ => {
+                        return Err(TranspileError::codegen(
+                            "Invalid `#[Signal([...])]` parameter entry; expected `'name' => 'type'` or `'name: type'`",
+                            Some(attr.span),
+                        ));
+                    }
+                }
+            }
+            return Ok(params);
+        }
+    }
+
+    for arg in &attr.args {
+        if let Expr::Str(spec, sp) = arg {
+            params.push(parse_signal_param_spec(spec, *sp)?);
+        } else {
+            return Err(TranspileError::codegen(
+                "Invalid `#[Signal(...)]` argument; expected string parameter spec like `'arg: type'` or an array map `['arg' => 'type']`",
+                Some(attr.span),
+            ));
+        }
+    }
+
+    Ok(params)
+}
+
+fn parse_signal_param_spec(
+    spec: &str,
+    span: crate::error::Span,
+) -> Result<SignalParamInfo, TranspileError> {
+    let trimmed = spec.trim();
+    if let Some((name_part, ty_part)) = trimmed.split_once(':') {
+        let name = normalize_signal_param_name(name_part, span)?;
+        let ty = parse_signal_param_type(ty_part, span)?;
+        Ok(SignalParamInfo {
+            name,
+            ty,
+            default: None,
+        })
+    } else {
+        let name = normalize_signal_param_name(trimmed, span)?;
+        Ok(SignalParamInfo {
+            name,
+            ty: None,
+            default: None,
+        })
+    }
+}
+
+fn normalize_signal_param_name(
+    raw: &str,
+    span: crate::error::Span,
+) -> Result<String, TranspileError> {
+    let name = raw.trim().trim_start_matches('$');
+    let mut chars = name.chars();
+    let valid = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(TranspileError::codegen(
+            format!("Invalid `#[Signal]` parameter name `{raw}`"),
+            Some(span),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn parse_signal_param_type(
+    raw: &str,
+    span: crate::error::Span,
+) -> Result<Option<TypeExpr>, TranspileError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "mixed" {
+        return Ok(None);
+    }
+    let Some(ty) = parse_type_expr(trimmed) else {
+        return Err(TranspileError::codegen(
+            format!("Invalid `#[Signal]` parameter type `{raw}`"),
+            Some(span),
+        ));
+    };
+    Ok(Some(ty))
+}
+
+fn infer_simple_const_expr_type(expr: &Expr) -> Option<TypeExpr> {
+    match expr {
+        Expr::Int(_, _) => Some(TypeExpr::Named("int".to_string())),
+        Expr::Float(_, _) => Some(TypeExpr::Named("float".to_string())),
+        Expr::Str(_, _) => Some(TypeExpr::Named("string".to_string())),
+        Expr::Bool(_, _) => Some(TypeExpr::Named("bool".to_string())),
+        Expr::New { class, .. } => Some(TypeExpr::Named(class.clone())),
+        Expr::Call { callee, .. } => {
+            if let Expr::Ident(name, _) = callee.as_ref() {
+                if is_default_builtin_value_type(name) {
+                    return Some(TypeExpr::Named(name.clone()));
+                }
+            }
+            None
+        }
+        Expr::ArrayLit { items, .. } if !items.is_empty() && items.iter().all(|i| i.key.is_none()) => {
+            let first = infer_simple_const_expr_type(&items[0].value)?;
+            if items
+                .iter()
+                .skip(1)
+                .all(|i| infer_simple_const_expr_type(&i.value).as_ref() == Some(&first))
+            {
+                Some(TypeExpr::Generic {
+                    name: "GDArray".to_string(),
+                    args: vec![first],
+                })
+            } else {
+                Some(TypeExpr::Named("GDArray".to_string()))
+            }
+        }
+        _ => None,
     }
 }

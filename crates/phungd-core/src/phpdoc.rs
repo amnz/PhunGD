@@ -62,6 +62,22 @@ impl PhpDoc {
     }
 }
 
+/// Parse a standalone type expression string (e.g. `string`, `?CellState`, `GDArray<int>`).
+pub fn parse_type_expr(raw: &str) -> Option<TypeExpr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut p = TypeParser::new(trimmed);
+    let ty = p.parse_type()?;
+    p.skip_ws();
+    if p.pos == p.src.len() {
+        Some(ty)
+    } else {
+        None
+    }
+}
+
 struct TypeParser<'a> {
     src: &'a [u8],
     pos: usize,

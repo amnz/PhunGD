@@ -703,7 +703,7 @@ class HexGrid extends Node2D
     assert!(gd.contains("var legacy: Vector2i = Vector2i(3, 4)"));
     // Engine classes still emit `.new(...)`
     assert!(gd.contains("var node: Node2D = Node2D.new()"));
-    assert!(gd.contains("var zero = Vector2.ZERO"));
+    assert!(gd.contains("var zero: Vector2 = Vector2.ZERO"));
     assert!(gd.contains("var sum_x = (pos + delta).x"));
 }
 
@@ -1210,4 +1210,547 @@ class BoardView extends Control
     // #[Init] without argument must fail
     let bad = "<?php class A { #[Init] public const X = null; }";
     assert!(transpile(bad).is_err());
+}
+
+#[test]
+fn infers_inherited_nullable_const_array_and_packed_array_receivers_for_builtin_ops() {
+    let index_json = r#"{
+        "godot_version": "Godot Engine v4.7.stable",
+        "builtin_classes": ["Vector2", "Vector2i", "Rect2", "Color", "PackedVector2Array"],
+        "parents": {
+            "CanvasItem": "Node",
+            "Control": "CanvasItem",
+            "Panel": "Control"
+        },
+        "utilities": {},
+        "props": {
+            "Control": { "size": "Vector2" },
+            "Rect2": { "size": "Vector2" }
+        },
+        "methods": {
+            "Control": { "get_rect": "Rect2" }
+        }
+    }"#;
+    let index = GodotTypeIndex::from_json(index_json).unwrap();
+
+    let consts_src = r#"<?php
+class HexConsts extends RefCounted
+{
+    #[Init([new Vector2(1.0, 0.0), new Vector2(0.0, 1.0)])]
+    public const array SHARED_HEX = [];
+}
+"#;
+
+    let view_src = r#"<?php
+class BoardView extends Control
+{
+    /** @var GDArray<Vector2> */
+    #[Init([new Vector2(1.0, 0.0), new Vector2(0.5, 0.866)])]
+    public const array UNIT_HEX = [];
+
+    #[Init([new Vector2(1.0, 0.0), new Vector2(0.5, 0.866)])]
+    public const array UNIT_HEX_NO_DOC = [];
+
+    public ?Panel $cal_streak_panel = null;
+
+    /**
+     * @param GDArray<Vector2> $vecs
+     * @param GDDictionary<string, Color> $colors
+     */
+    public function draw_hex(int $k, int $i, float $r, Vector2 $c, PackedVector2Array $pts, GDArray $vecs, GDDictionary $colors): void
+    {
+        $half = $this->size->mul(0.5);
+        $panel_half = $this->cal_streak_panel->size->mul(0.5);
+        $rect_half = $this->get_rect()->size->mul(0.5);
+        $u1 = self::UNIT_HEX[$k]->mul($r);
+        $u2 = self::UNIT_HEX_NO_DOC[$k]->mul($r);
+        $u3 = HexConsts::SHARED_HEX[$k]->mul($r);
+        $diff = $pts[$i]->sub($c);
+        $sum = $vecs[$i]->add($c);
+        $dim = $colors['bg']->mul(0.5);
+        $one2 = Vector2::ONE->mul(2.0);
+        foreach (self::UNIT_HEX as $v) {
+            $scaled = $v->mul($r);
+        }
+        foreach ($pts as $pt) {
+            $rel = $pt->sub($c);
+        }
+    }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.load_godot_type_index(&index);
+    symbols.register_source(consts_src).unwrap();
+    symbols.register_source(view_src).unwrap();
+
+    let gd = transpile_with_symbols(view_src, &symbols)
+        .expect("inherited, nullable, const array, and PackedVector2Array receivers should infer");
+
+    assert!(gd.contains("var half: Vector2 = self.size * 0.5"));
+    assert!(gd.contains("var panel_half: Vector2 = self.cal_streak_panel.size * 0.5"));
+    assert!(gd.contains("var rect_half: Vector2 = self.get_rect().size * 0.5"));
+    assert!(gd.contains("var u1: Vector2 = UNIT_HEX[k] * r"));
+    assert!(gd.contains("var u2: Vector2 = UNIT_HEX_NO_DOC[k] * r"));
+    assert!(gd.contains("var u3: Vector2 = HexConsts.SHARED_HEX[k] * r"));
+    assert!(gd.contains("var diff: Vector2 = pts[i] - c"));
+    assert!(gd.contains("var sum: Vector2 = vecs[i] + c"));
+    assert!(gd.contains("var dim: Color = colors[\"bg\"] * 0.5"));
+    assert!(gd.contains("var one2: Vector2 = Vector2.ONE * 2.0"));
+    assert!(gd.contains("for v: Vector2 in UNIT_HEX:\n\t\tvar scaled: Vector2 = v * r"));
+    assert!(gd.contains("for pt: Vector2 in pts:\n\t\tvar rel: Vector2 = pt - c"));
+}
+
+#[test]
+fn transpiles_nullable_enums_and_backed_unit_enum_interop() {
+    let int_enum_src = r#"<?php
+enum CellState: int
+{
+    case EMPTY = 0;
+    case FILL = 1;
+    case CROSS = 2;
+
+    public static function next_value(int $raw): int
+    {
+        $cur = self::from($raw);
+        $fallback = self::tryFrom($raw) ?? self::EMPTY;
+        $count = self::cases()->size();
+        return ($cur->value + $fallback->value + self::CROSS->value) % $count;
+    }
+}
+"#;
+
+    let str_enum_src = r#"<?php
+enum ThemeMode: string
+{
+    case LIGHT = 'light';
+    case DARK = 'dark';
+}
+"#;
+
+    let pure_enum_src = r#"<?php
+enum Direction
+{
+    case UP;
+    case DOWN;
+}
+"#;
+
+    let consumer_src = r#"<?php
+class BoardInput extends RefCounted
+{
+    public CellState $default_state = CellState::CROSS;
+    public ?CellState $drag_target_state = null;
+    public CellState|null $alt_state = null;
+    public ?ThemeMode $theme = null;
+    public ?Direction $facing = null;
+
+    public function set_drag(?CellState $state = null): ?CellState
+    {
+        $this->drag_target_state = $state;
+        return $this->drag_target_state;
+    }
+
+    public function demo(int $raw, bool $flag, string $theme_raw): void
+    {
+        $resolved = $this->drag_target_state ?? CellState::EMPTY;
+        $v_cur = $this->default_state->value;
+        $v_null = $this->drag_target_state->value;
+        $v_const = CellState::CROSS->value;
+        $v_expr = ($flag ? CellState::FILL : CellState::CROSS)->value + 1;
+        $v_res = $resolved->value;
+        $n_cur = $this->default_state->name;
+
+        $from_int = CellState::from($raw);
+        $try_int = CellState::tryFrom($raw);
+        $all_cells = CellState::cases();
+        foreach (CellState::cases() as $st) {
+            $sv = $st->value;
+            $sn = $st->name;
+        }
+
+        $piped_from = $raw |> CellState::from(...);
+        $piped_try = $raw |> CellState::tryFrom(...);
+        $try_cb = CellState::tryFrom(...);
+
+        $t_from = ThemeMode::from($theme_raw);
+        $t_try = ThemeMode::tryFrom($theme_raw);
+        $t_val = $t_from->value;
+        $t_name = $t_from->name;
+        $t_all = ThemeMode::cases();
+
+        $d_all = Direction::cases();
+        $d_name = Direction::UP->name;
+    }
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(int_enum_src).unwrap();
+    symbols.register_source(str_enum_src).unwrap();
+    symbols.register_source(pure_enum_src).unwrap();
+    symbols.register_source(consumer_src).unwrap();
+
+    // 1. Int-backed enum emission
+    let int_gd = transpile_with_symbols(int_enum_src, &symbols).expect("int enum should transpile");
+    assert!(int_gd.contains("static func cases() -> Array[Type]:\n\treturn [EMPTY, FILL, CROSS]"));
+    assert!(int_gd.contains("static func from(value: int) -> Type:\n\tassert(Type.values().has(value), \"Invalid CellState value: %s\" % [value])\n\treturn value as Type"));
+    assert!(int_gd.contains("static func try_from(value: int):\n\treturn value as Type if Type.values().has(value) else null"));
+    assert!(int_gd.contains("var cur: CellState.Type = from(raw)"));
+    assert!(int_gd.contains("var fallback: CellState.Type = ((func(__v): return __v if __v != null else EMPTY).call(try_from(raw)))")
+        || int_gd.contains("var fallback: CellState.Type = (func(__v): return __v if __v != null else EMPTY).call(try_from(raw))"));
+    assert!(int_gd.contains("var count: int = cases().size()"));
+    assert!(int_gd.contains("return (cur + fallback + CROSS) % count"));
+
+    // 2. String-backed enum emission
+    let str_gd = transpile_with_symbols(str_enum_src, &symbols).expect("string enum should transpile");
+    assert!(str_gd.contains("const LIGHT: String = \"light\""));
+    assert!(str_gd.contains("const _CASE_NAMES: Dictionary = {\n\tLIGHT: \"LIGHT\",\n\tDARK: \"DARK\",\n}"));
+    assert!(str_gd.contains("static func cases() -> Array[String]:\n\treturn [LIGHT, DARK]"));
+    assert!(str_gd.contains("static func from(value: String) -> String:\n\tassert(_CASE_NAMES.has(value), \"Invalid ThemeMode value: %s\" % [value])\n\treturn value"));
+    assert!(str_gd.contains("static func try_from(value: String):\n\treturn value if _CASE_NAMES.has(value) else null"));
+
+    // 3. Pure unit enum emission (cases() only, no from/try_from)
+    let pure_gd = transpile_with_symbols(pure_enum_src, &symbols).expect("pure enum should transpile");
+    assert!(pure_gd.contains("static func cases() -> Array[Type]:\n\treturn [UP, DOWN]"));
+    assert!(!pure_gd.contains("static func from("));
+    assert!(!pure_gd.contains("static func try_from("));
+
+    // 4. Consumer: nullable erasure + BackedEnum/UnitEnum interop
+    let gd = transpile_with_symbols(consumer_src, &symbols).expect("consumer should transpile");
+    assert!(gd.contains("var default_state: CellState.Type = CellState.CROSS"));
+    assert!(gd.contains("var drag_target_state = null"));
+    assert!(gd.contains("var alt_state = null"));
+    assert!(gd.contains("var theme = null"));
+    assert!(gd.contains("var facing = null"));
+    assert!(gd.contains("func set_drag(state = null):"));
+    assert!(gd.contains("var resolved: CellState.Type = (self.drag_target_state if self.drag_target_state != null else CellState.EMPTY)"));
+    assert!(gd.contains("var v_cur: int = self.default_state"));
+    assert!(gd.contains("var v_null: int = self.drag_target_state"));
+    assert!(gd.contains("var v_const: int = CellState.CROSS"));
+    assert!(gd.contains("var v_expr: int = (CellState.FILL if flag else CellState.CROSS) + 1"));
+    assert!(gd.contains("var v_res: int = resolved"));
+    assert!(gd.contains("var n_cur: String = str(CellState.Type.find_key(self.default_state))"));
+    assert!(gd.contains("var from_int: CellState.Type = CellState.from(raw)"));
+    assert!(gd.contains("var try_int = CellState.try_from(raw)"));
+    assert!(gd.contains("var all_cells: Array[CellState.Type] = CellState.cases()"));
+    assert!(gd.contains("for st: CellState.Type in CellState.cases():\n\t\tvar sv: int = st\n\t\tvar sn: String = str(CellState.Type.find_key(st))"));
+    assert!(gd.contains("var piped_from: CellState.Type = CellState.from(raw)"));
+    assert!(gd.contains("var piped_try = CellState.try_from(raw)"));
+    assert!(gd.contains("var try_cb: Callable = CellState.try_from"));
+    assert!(gd.contains("var t_from: String = ThemeMode.from(theme_raw)"));
+    assert!(gd.contains("var t_try = ThemeMode.try_from(theme_raw)"));
+    assert!(gd.contains("var t_val: String = t_from"));
+    assert!(gd.contains("var t_name: String = ThemeMode._CASE_NAMES.get(t_from, \"\")"));
+    assert!(gd.contains("var t_all: Array[String] = ThemeMode.cases()"));
+    assert!(gd.contains("var d_all: Array[Direction.Type] = Direction.cases()"));
+    assert!(gd.contains("var d_name: String = str(Direction.Type.find_key(Direction.UP))"));
+
+    // 5. Pure enum rejects ->value, ::from(), ::tryFrom()
+    let bad_value = "<?php class Bad { public function f(Direction $d): int { return $d->value; } }";
+    assert!(transpile_with_symbols(bad_value, &symbols).is_err());
+
+    let bad_from = "<?php class Bad { public function f(): Direction { return Direction::from(0); } }";
+    assert!(transpile_with_symbols(bad_from, &symbols).is_err());
+
+    let bad_try_from = "<?php class Bad { public function f(): ?Direction { return Direction::tryFrom(0); } }";
+    assert!(transpile_with_symbols(bad_try_from, &symbols).is_err());
+
+    let bad_fcc = "<?php class Bad { public function f(): callable { return Direction::tryFrom(...); } }";
+    assert!(transpile_with_symbols(bad_fcc, &symbols).is_err());
+}
+
+#[test]
+fn transpiles_signal_properties_method_emit_desugaring_and_compile_time_validation() {
+    let trait_src = r#"<?php
+trait AudioEmitter
+{
+    #[Signal('sfx_name: string', 'pitch_jitter: float')]
+    public Signal $sfx_requested;
+}
+"#;
+
+    let emitter_src = r#"<?php
+class BoardEmitter extends Node
+{
+    use AudioEmitter;
+
+    #[Signal]
+    public Signal $board_cleared;
+
+    #[Signal(['row' => 'int', 'col' => 'int', 'items' => 'GDArray<int>'])]
+    public Signal $cell_changed;
+
+    #[Signal('payload')]
+    public Signal $raw_event;
+
+    #[Signal]
+    public function cleared(int $stage_id): void {}
+
+    #[Signal]
+    public function stepped(string $kind, float $gain = 1.0): void {}
+
+    public function trigger(GDArray $nums, mixed $dyn): void
+    {
+        $this->board_cleared->emit();
+        $this->sfx_requested->emit('ui_click', 0.05);
+        $this->sfx_requested->emit('ui_click', 1); // int -> float widening allowed
+        $this->sfx_requested->emit(sname('ui_click'), 0.2); // StringName -> string allowed
+        $this->cell_changed->emit(2, 3, $nums);
+        $this->raw_event->emit($dyn);
+
+        $this->cleared(5);
+        $this->stepped('walk');
+        $this->stepped('run', 0.5);
+        $cb = $this->cleared(...);
+        $pfa = $this->stepped('hop', ?);
+    }
+}
+"#;
+
+    let listener_src = r#"<?php
+class GameController extends Node
+{
+    public function wire(BoardEmitter $board): void
+    {
+        $board->sfx_requested->connect($this->on_sfx(...));
+        $board->sfx_requested->emit('fanfare', 0.0);
+        $board->cleared(9);
+        await($board->board_cleared);
+    }
+
+    public function on_sfx(string $sfx_name, float $pitch_jitter): void {}
+}
+"#;
+
+    let mut symbols = SymbolTable::new();
+    symbols.register_source(trait_src).unwrap();
+    symbols.register_source(emitter_src).unwrap();
+    symbols.register_source(listener_src).unwrap();
+
+    let emitter_gd =
+        transpile_with_symbols(emitter_src, &symbols).expect("emitter should transpile cleanly");
+    assert!(emitter_gd.contains("signal sfx_requested(sfx_name: String, pitch_jitter: float)"));
+    assert!(emitter_gd.contains("signal board_cleared\n"));
+    assert!(emitter_gd.contains("signal cell_changed(row: int, col: int, items: Array[int])"));
+    assert!(emitter_gd.contains("signal raw_event(payload)"));
+    assert!(emitter_gd.contains("signal cleared(stage_id: int)"));
+    assert!(emitter_gd.contains("signal stepped(kind: String, gain: float)"));
+    assert!(!emitter_gd.contains("var sfx_requested"));
+    assert!(!emitter_gd.contains("var board_cleared"));
+    assert!(emitter_gd.contains("self.board_cleared.emit()"));
+    assert!(emitter_gd.contains("self.sfx_requested.emit(\"ui_click\", 0.05)"));
+    assert!(emitter_gd.contains("self.cleared.emit(5)"));
+    assert!(emitter_gd.contains("self.stepped.emit(\"walk\", 1.0)"));
+    assert!(emitter_gd.contains("self.stepped.emit(\"run\", 0.5)"));
+    assert!(emitter_gd.contains("var cb: Callable = self.cleared.emit"));
+    assert!(emitter_gd.contains("var pfa: Callable = (func(__p0): return self.stepped.emit(\"hop\", __p0))"));
+
+    let listener_gd =
+        transpile_with_symbols(listener_src, &symbols).expect("listener should transpile cleanly");
+    assert!(listener_gd.contains("board.sfx_requested.connect(self.on_sfx)"));
+    assert!(listener_gd.contains("board.sfx_requested.emit(\"fanfare\", 0.0)"));
+    assert!(listener_gd.contains("board.cleared.emit(9)"));
+    assert!(listener_gd.contains("await board.board_cleared"));
+
+    // Compile-time emit validation errors (property signals & cross-class signals)
+    let bad_arity_few = r#"<?php
+class BadArity extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit('ui_click'); }
+}"#;
+    let err = transpile_with_symbols(bad_arity_few, &symbols).unwrap_err();
+    assert!(err.message.contains("expects 2 argument(s), got 1"));
+
+    let bad_arity_many = r#"<?php
+class BadArity2 extends Node {
+    public function f(BoardEmitter $b): void { $b->board_cleared->emit(1); }
+}"#;
+    let err = transpile_with_symbols(bad_arity_many, &symbols).unwrap_err();
+    assert!(err.message.contains("expects 0 argument(s), got 1"));
+
+    let bad_type_arg1 = r#"<?php
+class BadType1 extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit(123, 0.05); }
+}"#;
+    let err = transpile_with_symbols(bad_type_arg1, &symbols).unwrap_err();
+    assert!(err.message.contains("expects `string`, got `int`"));
+
+    let bad_type_arg2 = r#"<?php
+class BadType2 extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit('ui_click', 'loud'); }
+}"#;
+    let err = transpile_with_symbols(bad_type_arg2, &symbols).unwrap_err();
+    assert!(err.message.contains("expects `float`, got `string`"));
+
+    let bad_null_arg = r#"<?php
+class BadNull extends Node {
+    public function f(BoardEmitter $b): void { $b->sfx_requested->emit(null, 0.05); }
+}"#;
+    let err = transpile_with_symbols(bad_null_arg, &symbols).unwrap_err();
+    assert!(err.message.contains("got `null`"));
+
+    let bad_method_signal_type = r#"<?php
+class BadMethodSig extends Node {
+    public function f(BoardEmitter $b): void { $b->cleared('wrong'); }
+}"#;
+    let err = transpile_with_symbols(bad_method_signal_type, &symbols).unwrap_err();
+    assert!(err.message.contains("expects `int`, got `string`"));
+
+    let bad_attr_syntax = r#"<?php
+class BadAttr extends Node {
+    #[Signal(123)]
+    public Signal $broken;
+}"#;
+    assert!(transpile_with_symbols(bad_attr_syntax, &symbols).is_err());
+}
+
+#[test]
+fn generates_godot_builtin_class_signal_stubs_and_index() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [],
+        "classes": [
+            {
+                "name": "Node",
+                "inherits": "Object",
+                "properties": [],
+                "signals": [
+                    { "name": "ready" },
+                    { "name": "child_entered_tree", "arguments": [ { "name": "node", "type": "Node" } ] }
+                ],
+                "methods": []
+            },
+            {
+                "name": "BaseButton",
+                "inherits": "Node",
+                "properties": [
+                    { "name": "button_pressed", "type": "bool" }
+                ],
+                "signals": [
+                    { "name": "pressed" },
+                    { "name": "toggled", "arguments": [ { "name": "toggled_on", "type": "bool" } ] },
+                    { "name": "button_pressed" },
+                    { "name": "ready" }
+                ],
+                "methods": []
+            }
+        ],
+        "singletons": [],
+        "utility_functions": [],
+        "global_constants": [],
+        "global_enums": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+    assert!(stubs.contains("    public Signal $ready;\n"));
+    assert!(stubs.contains("    /** Signal: child_entered_tree(?Node $node) */\n    public Signal $child_entered_tree;\n"));
+    assert!(stubs.contains("    public Signal $pressed;\n"));
+    assert!(stubs.contains("    /** Signal: toggled(bool $toggled_on) */\n    public Signal $toggled;\n"));
+    // Colliding property `button_pressed` and ancestor signal `ready` must not be duplicated on BaseButton
+    assert_eq!(stubs.matches("public Signal $ready;").count(), 1);
+    assert!(!stubs.contains("public Signal $button_pressed;"));
+
+    let idx = api.to_type_index();
+    assert_eq!(
+        idx.props.get("BaseButton").and_then(|m| m.get("pressed")).map(|s| s.as_str()),
+        Some("Signal")
+    );
+    assert_eq!(
+        idx.props.get("Node").and_then(|m| m.get("ready")).map(|s| s.as_str()),
+        Some("Signal")
+    );
+}
+
+#[test]
+fn emits_narrow_param_types_for_virtual_methods_to_avoid_php_contravariance_errors() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [],
+        "classes": [
+            {
+                "name": "Node",
+                "inherits": "Object",
+                "properties": [],
+                "signals": [],
+                "methods": [
+                    {
+                        "name": "_process",
+                        "is_virtual": true,
+                        "arguments": [ { "name": "delta", "type": "float" } ]
+                    },
+                    {
+                        "name": "_input",
+                        "is_virtual": true,
+                        "arguments": [ { "name": "event", "type": "InputEvent" } ]
+                    },
+                    {
+                        "name": "_set",
+                        "is_virtual": true,
+                        "arguments": [
+                            { "name": "property", "type": "StringName" },
+                            { "name": "value", "type": "Variant" }
+                        ],
+                        "return_value": { "type": "bool" }
+                    },
+                    {
+                        "name": "_custom_virtual",
+                        "is_virtual": true,
+                        "arguments": [
+                            { "name": "items", "type": "Array" },
+                            { "name": "meta", "type": "Dictionary" },
+                            { "name": "obj", "type": "Object" }
+                        ]
+                    },
+                    {
+                        "name": "add_child",
+                        "is_virtual": false,
+                        "arguments": [ { "name": "node", "type": "Node" } ]
+                    },
+                    {
+                        "name": "set_time_scale",
+                        "is_virtual": false,
+                        "arguments": [ { "name": "scale", "type": "float" } ]
+                    },
+                    {
+                        "name": "set_name",
+                        "is_virtual": false,
+                        "arguments": [ { "name": "name", "type": "StringName" } ]
+                    }
+                ]
+            },
+            {
+                "name": "Control",
+                "inherits": "Node",
+                "properties": [],
+                "signals": [],
+                "methods": [
+                    {
+                        "name": "_gui_input",
+                        "is_virtual": true,
+                        "arguments": [ { "name": "event", "type": "InputEvent" } ]
+                    }
+                ]
+            }
+        ],
+        "singletons": [],
+        "utility_functions": [],
+        "global_constants": [],
+        "global_enums": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+
+    // Virtual methods emit narrow parameter types (safe to override with narrow or wide types)
+    assert!(stubs.contains("public function _process(float $delta): void {}"));
+    assert!(stubs.contains("public function _input(InputEvent $event): void {}"));
+    assert!(stubs.contains("public function _gui_input(InputEvent $event): void {}"));
+    assert!(stubs.contains("public function _set(StringName $property, mixed $value): bool {}"));
+    assert!(stubs.contains("public function _custom_virtual(GDArray $items, GDDictionary $meta, GDObject $obj): void {}"));
+
+    // Non-virtual methods keep ergonomic widened parameter types for callers
+    assert!(stubs.contains("public function add_child(?Node $node): void {}"));
+    assert!(stubs.contains("public function set_time_scale(float|int $scale): void {}"));
+    assert!(stubs.contains("public function set_name(string|StringName $name): void {}"));
 }

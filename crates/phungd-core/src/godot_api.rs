@@ -57,6 +57,7 @@ pub struct GodotMethodInfo {
     pub name: String,
     pub is_static: bool,
     pub is_vararg: bool,
+    pub is_virtual: bool,
     pub args: Vec<GodotArgInfo>,
     pub return_type: Option<String>, // Raw Godot type name, None for void
 }
@@ -75,6 +76,12 @@ pub struct GodotOperatorInfo {
     pub return_type: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct GodotSignalInfo {
+    pub name: String,
+    pub args: Vec<GodotArgInfo>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GodotClassInfo {
     pub name: String,
@@ -86,6 +93,7 @@ pub struct GodotClassInfo {
     pub constants: Vec<(String, i64)>,
     pub typed_constants: Vec<(String, String)>, // (name, godot_type) for builtin value constants
     pub props: Vec<(String, String)>,           // (name, godot_type)
+    pub signals: Vec<GodotSignalInfo>,
     pub methods: Vec<GodotMethodInfo>,
 }
 
@@ -184,6 +192,7 @@ impl GodotApi {
                     name: name.to_string(),
                     is_static: false,
                     is_vararg,
+                    is_virtual: false,
                     args,
                     return_type,
                 });
@@ -213,6 +222,7 @@ impl GodotApi {
                     constants: Vec::new(),
                     typed_constants: Vec::new(),
                     props: Vec::new(),
+                    signals: Vec::new(),
                     methods: Vec::new(),
                 };
                 if let Some(ctors) = bc.get("constructors").and_then(|v| v.as_array()) {
@@ -311,6 +321,7 @@ impl GodotApi {
                             name: mn.to_string(),
                             is_static,
                             is_vararg,
+                            is_virtual: false,
                             args,
                             return_type,
                         });
@@ -342,6 +353,7 @@ impl GodotApi {
                     constants: Vec::new(),
                     typed_constants: Vec::new(),
                     props: Vec::new(),
+                    signals: Vec::new(),
                     methods: Vec::new(),
                 };
 
@@ -389,6 +401,25 @@ impl GodotApi {
                     }
                 }
 
+                let mut seen_signals = HashSet::new();
+                if let Some(signals) = cls.get("signals").and_then(|v| v.as_array()) {
+                    for s in signals {
+                        let Some(sn) = s.get("name").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        if is_valid_php_ident(sn)
+                            && !seen_props.contains(sn)
+                            && seen_signals.insert(sn.to_string())
+                        {
+                            let args = parse_args(s.get("arguments"));
+                            info.signals.push(GodotSignalInfo {
+                                name: sn.to_string(),
+                                args,
+                            });
+                        }
+                    }
+                }
+
                 let mut seen_methods = HashSet::new();
                 if let Some(methods) = cls.get("methods").and_then(|v| v.as_array()) {
                     for m in methods {
@@ -402,6 +433,8 @@ impl GodotApi {
                             m.get("is_static").and_then(|v| v.as_bool()).unwrap_or(false)
                                 || is_singleton;
                         let is_vararg = m.get("is_vararg").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let is_virtual =
+                            m.get("is_virtual").and_then(|v| v.as_bool()).unwrap_or(false);
                         let return_type = m
                             .get("return_value")
                             .and_then(|rv| rv.get("type"))
@@ -412,6 +445,7 @@ impl GodotApi {
                             name: mn.to_string(),
                             is_static,
                             is_vararg,
+                            is_virtual,
                             args,
                             return_type,
                         });
@@ -471,6 +505,11 @@ impl GodotApi {
                 if let Some(mapped) = normalize_godot_type_for_phungd(pt) {
                     p_map.insert(pn.clone(), mapped);
                 }
+            }
+            for sig in &cls.signals {
+                p_map
+                    .entry(sig.name.clone())
+                    .or_insert_with(|| "Signal".to_string());
             }
             if !p_map.is_empty() {
                 idx.props.insert(cls_name, p_map);
@@ -588,7 +627,7 @@ impl GodotApi {
             if !is_valid_php_ident(&u.name) || is_php_builtin_or_reserved_fn(&u.name) {
                 continue;
             }
-            let params = format_php_stub_params(&u.args, u.is_vararg);
+            let params = format_php_stub_params(&u.args, u.is_vararg, false);
             let ret = format_php_return_type(u.return_type.as_deref());
             out.push_str(&format!("function {}({params}): {ret} {{}}\n", u.name));
         }
@@ -615,7 +654,11 @@ impl GodotApi {
             );
             class_props_map.insert(
                 cls.name.as_str(),
-                cls.props.iter().map(|(n, _)| n.as_str()).collect(),
+                cls.props
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .chain(cls.signals.iter().map(|s| s.name.as_str()))
+                    .collect(),
             );
         }
         (parent_map, class_methods_map, class_props_map)
@@ -676,6 +719,25 @@ impl GodotApi {
             out.push_str(&format!("    public {php_ty} ${pn};\n"));
         }
 
+        for sig in &cls.signals {
+            if ancestor_props.contains(sig.name.as_str()) {
+                continue;
+            }
+            if !sig.args.is_empty() {
+                let sig_args: Vec<String> = sig
+                    .args
+                    .iter()
+                    .map(|a| format!("{} ${}", format_php_prop_type(&a.ty), a.name))
+                    .collect();
+                out.push_str(&format!(
+                    "    /** Signal: {}({}) */\n",
+                    sig.name,
+                    sig_args.join(", ")
+                ));
+            }
+            out.push_str(&format!("    public Signal ${};\n", sig.name));
+        }
+
         if cls.is_builtin && !cls.constructors.is_empty() {
             let ctor_params = format_merged_constructor_params(&cls.constructors);
             out.push_str(&format!("    public function __construct({ctor_params}) {{}}\n"));
@@ -703,7 +765,7 @@ impl GodotApi {
                 continue;
             }
             let static_kw = if m.is_static { "static " } else { "" };
-            let params = format_php_stub_params(&m.args, m.is_vararg);
+            let params = format_php_stub_params(&m.args, m.is_vararg, m.is_virtual);
             let ret = format_php_return_type(m.return_type.as_deref());
             out.push_str(&format!(
                 "    public {static_kw}function {}({params}): {ret} {{}}\n",
@@ -1006,6 +1068,40 @@ fn format_php_param_type(godot_ty: &str) -> String {
     }
 }
 
+fn format_php_virtual_param_type(godot_ty: &str) -> String {
+    // Virtual methods (`is_virtual: true`, e.g. `_process`, `_input`, `_gui_input`) are meant to
+    // be overridden in subclasses. Under PHP's parameter contravariance rules (Intelephense P1038),
+    // emitting narrow, un-widened parameter types in the parent stub allows subclasses to write
+    // either the natural narrow type (`float $delta`, `InputEvent $event`) OR a widened type
+    // (`float|int $delta`, `?InputEvent $event`).
+    if godot_ty == "Variant" || godot_ty.contains('*') || godot_ty.contains(' ') || godot_ty.contains(',') {
+        return "mixed".to_string();
+    }
+    if godot_ty.starts_with("enum::") || godot_ty.starts_with("bitfield::") {
+        return "int".to_string();
+    }
+    if godot_ty.starts_with("typedarray::") || godot_ty == "Array" {
+        return "GDArray".to_string();
+    }
+    if godot_ty.starts_with("typeddictionary::") || godot_ty == "Dictionary" {
+        return "GDDictionary".to_string();
+    }
+    match godot_ty {
+        "int" => "int".to_string(),
+        "float" => "float".to_string(),
+        "bool" => "bool".to_string(),
+        "String" => "string".to_string(),
+        "StringName" => "StringName".to_string(),
+        "NodePath" => "NodePath".to_string(),
+        "Callable" => "callable".to_string(),
+        "Signal" => "Signal".to_string(),
+        "Object" => "GDObject".to_string(),
+        other if is_default_builtin_value_type(other) => other.to_string(),
+        other if is_valid_php_ident(other) => other.to_string(),
+        _ => "mixed".to_string(),
+    }
+}
+
 fn format_php_prop_type(godot_ty: &str) -> String {
     if godot_ty == "Variant" || godot_ty.contains('*') || godot_ty.contains(' ') || godot_ty.contains(',') {
         return "mixed".to_string();
@@ -1064,7 +1160,7 @@ fn format_php_return_type(godot_ty: Option<&str>) -> String {
     }
 }
 
-fn format_php_stub_params(args: &[GodotArgInfo], is_vararg: bool) -> String {
+fn format_php_stub_params(args: &[GodotArgInfo], is_vararg: bool, is_virtual: bool) -> String {
     let mut parts = Vec::new();
     let mut seen = HashSet::new();
     let mut any_default = false;
@@ -1073,7 +1169,11 @@ fn format_php_stub_params(args: &[GodotArgInfo], is_vararg: bool) -> String {
         while !seen.insert(pname.clone()) {
             pname.push('_');
         }
-        let php_ty = format_php_param_type(&a.ty);
+        let php_ty = if is_virtual {
+            format_php_virtual_param_type(&a.ty)
+        } else {
+            format_php_param_type(&a.ty)
+        };
         if a.has_default || any_default {
             any_default = true;
             let def = if php_ty == "mixed" {
@@ -1083,7 +1183,7 @@ fn format_php_stub_params(args: &[GodotArgInfo], is_vararg: bool) -> String {
             } else {
                 match php_ty.as_str() {
                     "int" => " = 0",
-                    "float|int" => " = 0.0",
+                    "float" | "float|int" => " = 0.0",
                     "bool" => " = false",
                     "string" | "string|StringName" | "string|NodePath" => " = ''",
                     "GDArray|array" | "GDDictionary|array" => " = []",
