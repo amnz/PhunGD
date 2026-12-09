@@ -773,8 +773,20 @@ impl GodotApi {
             ));
         }
 
+        if is_dynamic_proxy_class(&cls.name) {
+            out.push_str("    public function __call(string $name, array $arguments): mixed {}\n");
+            out.push_str("    public function __get(string $name): mixed {}\n");
+            out.push_str("    public function __set(string $name, mixed $value): void {}\n");
+        }
+
         out.push_str("}\n");
     }
+}
+
+/// Godot engine classes that act as dynamic runtime proxies to foreign languages
+/// (Android JNI / Web JS), where arbitrary method/property calls are dispatched at runtime.
+fn is_dynamic_proxy_class(name: &str) -> bool {
+    matches!(name, "JavaClass" | "JavaObject" | "JavaScriptObject")
 }
 
 /// Write split PHP stub files into `stubs_dir`, removing any stale `<prefix>.php`

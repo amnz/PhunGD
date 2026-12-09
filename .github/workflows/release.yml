@@ -104,7 +104,7 @@ jobs:
           mkdir -p release_pkg/addons/phungd/bin release_pkg/stubs release_out
           cp addons/phungd/plugin.cfg release_pkg/addons/phungd/
           cp addons/phungd/phungd.gdextension release_pkg/addons/phungd/
-          cp addons/phungd/plugin.gd release_pkg/addons/phungd/
+          cp addons/phungd/*.gd release_pkg/addons/phungd/
           cp stubs/phungd_stubs.php release_pkg/stubs/
           cp artifacts/build-windows/addon/bin/* release_pkg/addons/phungd/bin/
           cp artifacts/build-linux/addon/bin/* release_pkg/addons/phungd/bin/

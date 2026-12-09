@@ -25,6 +25,8 @@
    │       ├── plugin.cfg
    │       ├── phungd.gdextension
    │       ├── plugin.gd
+   │       ├── config.gd
+   │       ├── cli.gd
    │       └── bin/
    │           ├── phungd_gdext.windows.x86_64.dll
    │           ├── libphungd_gdext.linux.x86_64.so
@@ -46,7 +48,32 @@
      - `PhunGD: Check All (.phun)`
      - `PhunGD: Generate Godot Stubs`
 
-### 3. VSCode (Intelephense) で補完を有効化
+### 3. `.phun` ソースディレクトリと `.gd` 出力ディレクトリを分ける（任意）
+デフォルトではプロジェクト全体（`res://`）をスキャンして各 `.phun` と同階層に `.gd` を生成しますが、**`プロジェクト設定` → `PhunGD`**（または `project.godot`）で分離できます。
+
+```ini
+[phungd]
+source_dir="res://phun"     # .phun ソースのルート（相対パスや res:// 外の ../phun 等も指定可）
+output_dir="res://scripts"  # .gd の出力先（空文字 "" にすると従来通り .phun と同階層へ出力）
+stubs_dir="res://stubs"     # PHP スタブ & godot_api_types.json の出力先
+```
+
+`output_dir` を設定した場合、サブディレクトリ構造を保ったまま出力されます（例：`res://phun/ui/board_view.phun` → `res://scripts/ui/board_view.gd`）。
+
+### 4. Godot エディタを使わずヘッドレスで実行する（`addons/phungd/cli.gd`）
+VSCode で編集し `godot --path .` で直接デバッグ起動するワークフローでは、`phungd.exe` を別途インストールしなくてもアドオン同梱の `cli.gd` 経由で GDExtension をそのまま実行できます（`project.godot` の `[phungd]` 設定を自動で読み込みます）。
+
+```powershell
+# .phun -> .gd ビルドしてそのままゲーム起動
+godot --headless --path . --script res://addons/phungd/cli.gd && godot --path .
+
+# サブコマンド & ディレクトリ上書き指定
+godot --headless --path . --script res://addons/phungd/cli.gd -- build --src res://phun --out res://scripts
+godot --headless --path . --script res://addons/phungd/cli.gd -- check
+godot --headless --path . --script res://addons/phungd/cli.gd -- gen-stubs
+```
+
+### 5. VSCode (Intelephense) で補完を有効化
 1. Godot エディタ上で **`プロジェクト` → `ツール` → `PhunGD: Generate Godot Stubs`** を 1 回実行します。
    - `res://stubs/godot_stubs_builtins.php` + `res://stubs/godot_stubs_classes_1.php`, `_2.php`...（Intelephense の 1MB 上限を回避するため約 550KB 単位に自動分割された全クラススタブ）と、`res://stubs/godot_api_types.json`（外部 API 自動型推論用キャッシュ）が生成されます。
    - これら自動生成ファイルは `.gitignore`（`/stubs/godot_stubs_*.php`, `/stubs/godot_api_types.json`）に追加して問題ありません。

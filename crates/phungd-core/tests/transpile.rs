@@ -1754,3 +1754,67 @@ fn emits_narrow_param_types_for_virtual_methods_to_avoid_php_contravariance_erro
     assert!(stubs.contains("public function set_time_scale(float|int $scale): void {}"));
     assert!(stubs.contains("public function set_name(string|StringName $name): void {}"));
 }
+
+#[test]
+fn emits_dynamic_proxy_magic_methods_for_java_and_javascript_objects() {
+    let mini_api = r#"{
+        "header": { "version_full_name": "Godot Engine v4.7.stable" },
+        "builtin_classes": [],
+        "classes": [
+            {
+                "name": "JavaClass",
+                "inherits": "RefCounted",
+                "properties": [],
+                "signals": [],
+                "methods": [
+                    { "name": "get_java_class_name", "return_value": { "type": "String" } }
+                ]
+            },
+            {
+                "name": "JavaObject",
+                "inherits": "RefCounted",
+                "properties": [],
+                "signals": [],
+                "methods": []
+            },
+            {
+                "name": "JavaScriptObject",
+                "inherits": "RefCounted",
+                "properties": [],
+                "signals": [],
+                "methods": []
+            },
+            {
+                "name": "Node",
+                "inherits": "Object",
+                "properties": [],
+                "signals": [],
+                "methods": []
+            }
+        ],
+        "singletons": [],
+        "utility_functions": [],
+        "global_constants": [],
+        "global_enums": []
+    }"#;
+
+    let api = GodotApi::from_extension_api_json(mini_api).expect("mini api should parse");
+    let stubs = api.generate_php_stubs();
+
+    // JavaClass, JavaObject, and JavaScriptObject all receive __call / __get / __set
+    assert_eq!(
+        stubs.matches("public function __call(string $name, array $arguments): mixed {}").count(),
+        3
+    );
+    assert_eq!(
+        stubs.matches("public function __get(string $name): mixed {}").count(),
+        3
+    );
+    assert_eq!(
+        stubs.matches("public function __set(string $name, mixed $value): void {}").count(),
+        3
+    );
+    // Regular classes like Node do not receive dynamic proxy magic methods
+    let node_section = stubs.split("class Node extends GDObject {").nth(1).unwrap();
+    assert!(!node_section.contains("__call"));
+}

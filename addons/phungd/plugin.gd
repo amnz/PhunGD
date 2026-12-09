@@ -1,21 +1,27 @@
 @tool
 extends EditorPlugin
 
+const PhunGDConfig = preload("res://addons/phungd/config.gd")
+
 const MENU_REBUILD := "PhunGD: Rebuild All (.phun -> .gd)"
 const MENU_CHECK := "PhunGD: Check All (.phun)"
 const MENU_GEN_STUBS := "PhunGD: Generate Godot Stubs"
 const POLL_INTERVAL_SEC := 0.8
 
 var _timer: Timer = null
+var _watched_source_dir: String = ""
 var _file_mtimes: Dictionary = {}
 
 
 func _enter_tree() -> void:
+	PhunGDConfig.ensure_project_settings()
+
 	add_tool_menu_item(MENU_REBUILD, _on_rebuild_all)
 	add_tool_menu_item(MENU_CHECK, _on_check_all)
 	add_tool_menu_item(MENU_GEN_STUBS, _on_generate_stubs)
 
-	_file_mtimes = _scan_phun_mtimes(_project_root())
+	_watched_source_dir = PhunGDConfig.source_dir()
+	_file_mtimes = _scan_phun_mtimes(_watched_source_dir)
 
 	_timer = Timer.new()
 	_timer.wait_time = POLL_INTERVAL_SEC
@@ -35,20 +41,15 @@ func _exit_tree() -> void:
 		_timer = null
 
 
-func _project_root() -> String:
-	return ProjectSettings.globalize_path("res://")
-
-
-func _api_cache_path() -> String:
-	var p := ProjectSettings.globalize_path("res://stubs/godot_api_types.json")
-	if FileAccess.file_exists(p):
-		return p
-	return ""
-
-
 func _on_poll_timeout() -> void:
-	var root := _project_root()
-	var current := _scan_phun_mtimes(root)
+	var src_dir := PhunGDConfig.source_dir()
+	if src_dir != _watched_source_dir:
+		_watched_source_dir = src_dir
+		_file_mtimes = _scan_phun_mtimes(src_dir)
+		_on_rebuild_all()
+		return
+
+	var current := _scan_phun_mtimes(src_dir)
 	var changed := false
 
 	if current.size() != _file_mtimes.size():
@@ -69,10 +70,12 @@ func _on_rebuild_all() -> void:
 		push_error("[PhunGD] GDExtension library (PhunGDTranspiler) is not loaded.")
 		return
 
+	var src_dir := PhunGDConfig.source_dir()
+	var out_dir := PhunGDConfig.output_dir()
 	var res: Dictionary = PhunGDTranspiler.transpile_directory(
-		_project_root(),
-		"",
-		_api_cache_path()
+		src_dir,
+		out_dir,
+		PhunGDConfig.api_cache_path()
 	)
 	var errors: Array = res.get("errors", [])
 	for err in errors:
@@ -81,7 +84,10 @@ func _on_rebuild_all() -> void:
 	var emitted: int = int(res.get("emitted", 0))
 	var erased: int = int(res.get("erased", 0))
 	if bool(res.get("ok", false)):
-		print("[PhunGD] Transpiled %d file(s) (%d interface/trait erased)." % [emitted, erased])
+		if out_dir.is_empty():
+			print("[PhunGD] Transpiled %d file(s) (%d interface/trait erased)." % [emitted, erased])
+		else:
+			print("[PhunGD] Transpiled %d file(s) (%d interface/trait erased) -> %s" % [emitted, erased, PhunGDConfig.raw_output_dir()])
 	else:
 		push_error("[PhunGD] Build finished with %d error(s)." % errors.size())
 
@@ -95,7 +101,10 @@ func _on_check_all() -> void:
 		push_error("[PhunGD] GDExtension library (PhunGDTranspiler) is not loaded.")
 		return
 
-	var res: Dictionary = PhunGDTranspiler.check_directory(_project_root(), _api_cache_path())
+	var res: Dictionary = PhunGDTranspiler.check_directory(
+		PhunGDConfig.source_dir(),
+		PhunGDConfig.api_cache_path()
+	)
 	var errors: Array = res.get("errors", [])
 	for err in errors:
 		push_error("[PhunGD] " + str(err))
@@ -112,28 +121,12 @@ func _on_generate_stubs() -> void:
 		push_error("[PhunGD] GDExtension library (PhunGDTranspiler) is not loaded.")
 		return
 
-	var tmp_dir := OS.get_user_data_dir().path_join("phungd_extapi_tmp")
-	DirAccess.make_dir_recursive_absolute(tmp_dir)
-	var godot_exe := OS.get_executable_path()
-	var output: Array = []
-	# Dump extension_api.json using the running Godot editor binary
-	var exit_code := OS.execute(godot_exe, ["--headless", "--dump-extension-api"], output, true)
-	# Godot writes extension_api.json in CWD; check both CWD and project root
-	var dump_path := _project_root().path_join("extension_api.json")
-	if not FileAccess.file_exists(dump_path):
-		dump_path = "extension_api.json"
-	if exit_code != 0 or not FileAccess.file_exists(dump_path):
-		push_error("[PhunGD] Failed to dump extension_api.json (exit=%d). You can also run `phungd gen-stubs --from-godot` via CLI." % exit_code)
-		return
-
-	var stubs_out := ProjectSettings.globalize_path("res://stubs")
-	var api_out := ProjectSettings.globalize_path("res://stubs/godot_api_types.json")
-	var res: Dictionary = PhunGDTranspiler.generate_stubs(dump_path, stubs_out, api_out)
-	DirAccess.remove_absolute(dump_path)
+	var stubs_out := PhunGDConfig.stubs_dir()
+	var res: Dictionary = PhunGDConfig.dump_and_generate_stubs(stubs_out)
 
 	if bool(res.get("ok", false)):
 		var files: Array = res.get("files", [])
-		print("[PhunGD] Generated stubs for %d Godot classes across %d file(s) -> res://stubs/" % [int(res.get("classes", 0)), files.size()])
+		print("[PhunGD] Generated stubs for %d Godot classes across %d file(s) -> %s" % [int(res.get("classes", 0)), files.size(), PhunGDConfig.raw_stubs_dir()])
 	else:
 		push_error("[PhunGD] Stub generation failed: " + str(res.get("error", "")))
 
