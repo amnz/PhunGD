@@ -2161,27 +2161,55 @@ impl Codegen {
                 if has_placeholder(args) {
                     return Some(TypeExpr::Named("Callable".to_string()));
                 }
+                let target_ty = self.infer_expr_type(target);
                 if matches!(target.as_ref(), Expr::This(_)) {
                     if let Some(ret) = self.method_return_types.get(method) {
                         return Some(ret.clone());
                     }
-                } else if let Some(TypeExpr::Named(target_cls)) = self.infer_expr_type(target) {
-                    if let Some(ret) = self.symbols.lookup_method_return(&target_cls, method) {
+                } else if let Some(TypeExpr::Named(ref target_cls)) = target_ty {
+                    if let Some(ret) = self.symbols.lookup_method_return(target_cls, method) {
                         return Some(ret);
+                    }
+                }
+                let is_string_target = matches!(
+                    target_ty,
+                    Some(TypeExpr::Named(ref n)) if n == "string" || n == "GDString" || n == "StringName"
+                );
+                if is_string_target {
+                    match method.as_str() {
+                        "match" | "matchn" | "is_valid_int" | "is_valid_float"
+                        | "is_absolute_path" | "is_relative_path" => {
+                            return Some(TypeExpr::Named("bool".to_string()));
+                        }
+                        _ => {}
                     }
                 }
                 match method.as_str() {
                     "sum" | "avg" | "to_float" => Some(TypeExpr::Named("float".to_string())),
-                    "count" | "size" | "length" | "find" | "rfind" | "to_int" => {
+                    "count" | "size" | "length" | "find" | "find_custom" | "rfind"
+                    | "rfind_custom" | "bsearch" | "bsearch_custom" | "resize" | "insert"
+                    | "to_int" | "hex_to_int" | "bin_to_int" | "hash" => {
                         Some(TypeExpr::Named("int".to_string()))
                     }
-                    "is_empty" | "has" | "any" | "all" | "begins_with" | "ends_with"
-                    | "contains" | "containsn" => Some(TypeExpr::Named("bool".to_string())),
+                    "is_empty" | "has" | "has_all" | "any" | "all" | "begins_with"
+                    | "ends_with" | "contains" | "containsn" | "is_typed" | "is_read_only"
+                    | "is_same_typed" => Some(TypeExpr::Named("bool".to_string())),
                     "split" | "rsplit" => Some(TypeExpr::Named("PackedStringArray".to_string())),
-                    "strip_edges" | "strip_escapes" | "trim_prefix" | "trim_suffix"
-                    | "to_lower" | "to_upper" | "replace" | "replacen" | "substr" | "left"
-                    | "right" | "pad_zeros" | "pad_decimals" | "lpad" | "rpad" | "join"
-                    | "repeat" => Some(TypeExpr::Named("string".to_string())),
+                    "strip_edges" | "strip_escapes" | "lstrip" | "rstrip" | "trim_prefix"
+                    | "trim_suffix" | "to_lower" | "to_upper" | "capitalize" | "to_camel_case"
+                    | "to_pascal_case" | "to_snake_case" | "to_kebab_case" | "replace"
+                    | "replacen" | "substr" | "left" | "right" | "pad_zeros" | "pad_decimals"
+                    | "lpad" | "rpad" | "join" | "repeat" | "path_join" | "get_extension"
+                    | "get_basename" | "get_base_dir" | "get_file" | "simplify_path" | "format"
+                    | "get_slice" | "md5_text" | "sha1_text" | "sha256_text" | "uri_encode"
+                    | "uri_decode" | "json_escape" | "c_escape" | "xml_escape" | "indent"
+                    | "dedent" => Some(TypeExpr::Named("string".to_string())),
+                    "merged" => Some(TypeExpr::Named("GDDictionary".to_string())),
+                    "duplicate" | "duplicate_deep" => target_ty,
+                    "slice" => match target_ty {
+                        Some(t) => Some(t),
+                        None => Some(TypeExpr::Named("GDArray".to_string())),
+                    },
                     "keys" | "values" | "filter" | "map" | "pluck" => {
                         Some(TypeExpr::Named("GDArray".to_string()))
                     }
